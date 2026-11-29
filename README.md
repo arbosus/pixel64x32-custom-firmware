@@ -19,7 +19,7 @@ HUB75 pins (identical in every stock release, see `include/board.h`):
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 25 | 26 | 27 | 14 | 12 | 13 | 23 | 19 | 5 | 17 | – | 4 | 15 | 16 |
 
-Button GPIO: **unknown**, so use the `probe` build to find it (below).
+Button: GPIO32 (module pad 8), shorts to GND when pressed. The `probe` build can confirm it.
 
 `scripts/find_hub75_pins.py <firmware.bin>` re-runs the pin-table search on any future stock release.
 
