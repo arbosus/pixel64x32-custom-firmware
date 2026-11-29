@@ -16,16 +16,19 @@ static MatrixPanel_I2S_DMA *dma = nullptr;
 static WebServer server(80);
 static Preferences prefs;
 
-enum Mode : uint8_t { MODE_CLOCK = 0, MODE_TEXT = 1, MODE_CLOCK_TEXT = 2, MODE_COUNT };
+// "Clock + line 1" from v0.1/v0.2 is gone: set line 1 to Clock in Lines mode instead.
+enum Mode : uint8_t { MODE_CLOCK = 0, MODE_LINES = 1, MODE_COUNT };
 
 struct Settings {
   uint8_t brightness = 60;
-  uint8_t mode = MODE_CLOCK_TEXT;
+  uint8_t mode = MODE_LINES;
   bool    hour12 = false;
+  bool    seconds = false;
   uint16_t color = 0;          // filled in at runtime (needs dma for color565)
   String  tz = "EST5EDT,M3.2.0,M11.1.0";
-  uint8_t lines = 1;                         // 1, 2 or 4 text lines
+  uint8_t lines = 2;                         // 1, 2 or 4 lines
   String  text[4] = {"Hello from custom firmware!", "Line 2", "Line 3", "Line 4"};
+  bool    isClock[4] = {true, false, false, false};   // line shows the time instead of text
   uint16_t lineColor[4] = {0xFFFF, 0x07FF, 0xFFE0, 0xF81F};  // white, cyan, yellow, magenta
 } cfg;
 
@@ -46,6 +49,8 @@ static void loadSettings() {
   cfg.text[0]    = prefs.getString("txt", cfg.text[0]);   // key kept from v0.1.x
   for (int i = 1; i < 4; i++) cfg.text[i] = prefs.getString(("txt" + String(i)).c_str(), cfg.text[i]);
   for (int i = 0; i < 4; i++) cfg.lineColor[i] = prefs.getUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
+  for (int i = 0; i < 4; i++) cfg.isClock[i] = prefs.getBool(("lk" + String(i)).c_str(), cfg.isClock[i]);
+  cfg.seconds    = prefs.getBool("sec", cfg.seconds);
   prefs.end();
 }
 
@@ -60,6 +65,8 @@ static void saveSettings() {
   prefs.putString("txt", cfg.text[0]);
   for (int i = 1; i < 4; i++) prefs.putString(("txt" + String(i)).c_str(), cfg.text[i]);
   for (int i = 0; i < 4; i++) prefs.putUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
+  for (int i = 0; i < 4; i++) prefs.putBool(("lk" + String(i)).c_str(), cfg.isClock[i]);
+  prefs.putBool("sec", cfg.seconds);
   prefs.end();
 }
 
@@ -141,23 +148,46 @@ static void buttonLoop() {
 #endif
 
 // ---------------------------------------------------------------- rendering
-static void drawClock(int y, uint8_t size) {
+// Clock in a line slot. y = top of the glyphs, size 1 (8 px row) or 2 (16 px row).
+//   size 1: "HH:MM" or "HH:MM:SS", centered (48 px max)
+//   size 2: "HH:MM" centered (60 px); with seconds, HH:MM large with a narrow
+//           colon plus small seconds bottom-aligned on the right = 63 px wide
+// Without seconds the colon blinks once a second.
+static void drawClock(int y, uint8_t size, uint16_t color) {
   struct tm t;
-  if (!getLocalTime(&t, 0)) { dma->setCursor(2, y); dma->setTextSize(1); dma->print("sync..."); return; }
+  if (!getLocalTime(&t, 0)) {
+    dma->setTextSize(1); dma->setTextColor(color);
+    dma->setCursor(11, y + (size == 2 ? 4 : 0)); dma->print("sync...");
+    return;
+  }
   int h = t.tm_hour;
   if (cfg.hour12) { h %= 12; if (!h) h = 12; }
-  char buf[8];
-  bool colon = (t.tm_sec % 2) == 0;
-  snprintf(buf, sizeof(buf), colon ? "%02d:%02d" : "%02d %02d", h, t.tm_min);
-  dma->setTextSize(size);
-  dma->setTextColor(cfg.color);
+  bool colon = cfg.seconds || (t.tm_sec % 2) == 0;
+  char buf[12];
+
+  if (size == 2 && cfg.seconds) {
+    snprintf(buf, sizeof(buf), "%02d%02d%02d", h, t.tm_min, t.tm_sec);
+    const int bigX[4] = {0, 12, 27, 39};
+    for (int k = 0; k < 4; k++) dma->drawChar(bigX[k], y, buf[k], color, color, 2);
+    dma->fillRect(23, y + 3, 2, 2, color);    // narrow colon
+    dma->fillRect(23, y + 9, 2, 2, color);
+    dma->drawChar(52, y + 7, buf[4], color, color, 1);   // seconds, bottom-aligned
+    dma->drawChar(58, y + 7, buf[5], color, color, 1);
+    return;
+  }
+
+  if (size == 1 && cfg.seconds) snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, t.tm_min, t.tm_sec);
+  else snprintf(buf, sizeof(buf), colon ? "%02d:%02d" : "%02d %02d", h, t.tm_min);
   int w = strlen(buf) * 6 * size;
-  dma->setCursor((PANEL_W - w) / 2 + 1, y);
+  dma->setTextSize(size);
+  dma->setTextColor(color);
+  dma->setCursor((PANEL_W - w + size) / 2, y);
   dma->print(buf);
 }
 
 // Draw text line i at row y. Centered if it fits, otherwise scrolls on its own.
 static void drawLine(int i, int y, uint8_t size) {
+  if (cfg.isClock[i]) { drawClock(y, size, cfg.lineColor[i]); return; }
   const String &s = cfg.text[i];
   if (!s.length()) return;
   int w = s.length() * 6 * size;
@@ -193,9 +223,8 @@ static void render() {
   if (!screenOn) return;
   dma->clearScreen();   // single-buffered; fine for 64x32 text
   switch (cfg.mode) {
-    case MODE_CLOCK:      drawClock(9, 2); break;
-    case MODE_TEXT:       drawLines(); break;
-    case MODE_CLOCK_TEXT: drawClock(2, 2); drawLine(0, 22, 1); break;
+    case MODE_CLOCK: drawClock(9, 2, cfg.color); break;   // full-screen clock, centered
+    case MODE_LINES: drawLines(); break;
   }
 }
 
@@ -204,18 +233,20 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta
 <title>Pixel64x32</title><style>body{font-family:sans-serif;max-width:420px;margin:2em auto}input,select{width:100%;padding:6px;margin:4px 0 12px}</style></head><body>
 <h2>Pixel64x32 custom</h2><p>Version: %VER%</p>
 <form action=/save method=post>
-Mode<select name=mode id=mode><option value=0>Clock</option><option value=1>Text</option><option value=2>Clock + line 1</option></select>
-Text lines<select name=lines id=lines onchange=sh()><option value=1>1</option><option value=2>2</option><option value=4>4</option></select>
+Mode<select name=mode id=mode><option value=0>Clock only</option><option value=1>Lines</option></select>
+Lines<select name=lines id=lines onchange=sh()><option value=1>1</option><option value=2>2</option><option value=4>4</option></select>
 %LINES%
 Brightness (0-255)<input type=number name=brt min=0 max=255 value=%BRT%>
-Clock color<input type=color name=col value="%COL%">
+Clock-only color<input type=color name=col value="%COL%">
 POSIX TZ<input name=tz value="%TZ%">
-<label><input type=checkbox name=h12 style=width:auto %H12%> 12-hour</label><br><br>
+<label><input type=checkbox name=h12 style=width:auto %H12%> 12-hour</label><br>
+<label><input type=checkbox name=sec style=width:auto %SEC%> Show seconds</label><br><br>
 <input type=submit value=Save></form>
 <p><a href=/update>Firmware update</a> &middot; <a href=/reboot>Reboot</a> &middot; <a href=/wifireset>Reset WiFi</a></p>
 <script>
 document.getElementById('mode').value='%MODE%';document.getElementById('lines').value='%NL%';
-function sh(){var n=+document.getElementById('lines').value;for(var i=1;i<=4;i++)document.getElementById('r'+i).style.display=i<=n?'':'none'}sh();
+function sh(){var n=+document.getElementById('lines').value;for(var i=1;i<=4;i++){document.getElementById('r'+i).style.display=i<=n?'':'none';
+document.getElementsByName('l'+i)[0].disabled=document.getElementsByName('k'+i)[0].checked}}sh();
 </script></body></html>)HTML";
 
 static const char UPDATE_HTML[] PROGMEM = R"HTML(<!doctype html><html><body style="font-family:sans-serif;max-width:420px;margin:2em auto">
@@ -241,7 +272,9 @@ static void handleRoot() {
     rows += "<div id=r" + n + ">Line " + n +
             "<div style=display:flex;gap:6px><input name=l" + n + " value=\"" + htmlEscape(cfg.text[i]) +
             "\"><input type=color name=c" + n + " value=\"" + hexColor(cfg.lineColor[i]) +
-            "\" style=width:60px></div></div>";
+            "\" style=width:60px><label style=white-space:nowrap><input type=checkbox name=k" + n +
+            " value=1 onchange=sh() style=width:auto" + (cfg.isClock[i] ? " checked" : "") +
+            "> Clock</label></div></div>";
   }
   p.replace("%LINES%", rows);
   p.replace("%NL%", String(cfg.lines));
@@ -249,6 +282,7 @@ static void handleRoot() {
   p.replace("%COL%", hexColor(cfg.color));
   p.replace("%TZ%", htmlEscape(cfg.tz));
   p.replace("%H12%", cfg.hour12 ? "checked" : "");
+  p.replace("%SEC%", cfg.seconds ? "checked" : "");
   p.replace("%MODE%", String(cfg.mode));
   server.send(200, "text/html", p);
 }
@@ -260,9 +294,19 @@ static uint16_t parseColor(const String &s) {      // "#rrggbb" or "rrggbb"
   return dma->color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
-// Shared by the form and the API: lines=1|2|4, l1..l4 text, c1..c4 colors, text= alias for l1
-static bool applyLineArgs() {
+// Shared by the form and the API: lines=1|2|4, l1..l4 text, c1..c4 colors,
+// k1..k4 = 1 makes that line a clock, sec=0|1 seconds, text= alias for l1.
+// HTML forms omit unticked checkboxes, so the form passes fromForm=true and
+// missing k*/sec mean "off"; the API only changes what it names.
+static bool applyLineArgs(bool fromForm) {
   bool changed = false;
+  for (int i = 0; i < 4; i++) {
+    String k = "k" + String(i + 1);
+    if (server.hasArg(k)) { cfg.isClock[i] = server.arg(k).toInt() != 0; changed = true; }
+    else if (fromForm)    { cfg.isClock[i] = false; changed = true; }
+  }
+  if (server.hasArg("sec")) cfg.seconds = fromForm || server.arg("sec").toInt() != 0;
+  else if (fromForm)        cfg.seconds = false;
   if (server.hasArg("lines")) { cfg.lines = validLines(server.arg("lines").toInt()); changed = true; }
   if (server.hasArg("text"))  { cfg.text[0] = server.arg("text"); changed = true; }
   for (int i = 0; i < 4; i++) {
@@ -276,7 +320,7 @@ static bool applyLineArgs() {
 
 static void handleSave() {
   if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
-  applyLineArgs();
+  applyLineArgs(true);
   if (server.hasArg("brt"))  cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255);
   if (server.hasArg("tz"))   { cfg.tz = server.arg("tz"); applyTz(); }
   if (server.hasArg("col"))  cfg.color = parseColor(server.arg("col"));
@@ -287,14 +331,14 @@ static void handleSave() {
   server.send(303);
 }
 
-// GET /api?lines=2&l1=...&l2=...&c1=ff0000&brt=..&mode=..   -> JSON state
+// GET /api?mode=1&lines=2&k1=1&sec=1&l2=...&c2=ff0000&brt=..   -> JSON state
 static void handleApi() {
-  applyLineArgs();
+  applyLineArgs(false);
   if (server.hasArg("brt"))  { cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255); dma->setBrightness8(cfg.brightness); }
   if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
   if (server.args()) saveSettings();
   String j = "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
-             ",\"lines\":" + String(cfg.lines) +
+             ",\"lines\":" + String(cfg.lines) + ",\"seconds\":" + String(cfg.seconds ? "true" : "false") +
              ",\"brightness\":" + String(cfg.brightness) + ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   server.send(200, "application/json", j);
 }

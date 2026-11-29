@@ -25,15 +25,19 @@ Button: GPIO32 (module pad 8), shorts to GND when pressed. The `probe` build can
 
 ## Features
 
-- NTP clock (POSIX TZ string, 12/24h, colour)
-- Text mode with 1, 2 or 4 lines, each with its own text and colour.
-  Each line is centred if it fits and scrolls on its own if it doesn't.
+- Two modes: **Clock only** (large, centered) and **Lines**
+- Lines mode: 1, 2 or 4 lines, each with its own colour. Each line is either
+  text (centred if it fits, otherwise scrolls on its own) or a **clock**.
   1 or 2 lines = 16 px text (about 5 chars per line), 4 lines = 8 px text (about 10 chars per line).
-- Clock + line 1 mode
+- Clock options: POSIX time zone, 12/24 h, **show seconds**.
+  At 16 px, `HH:MM:SS` is too wide for 64 px, so seconds are drawn small next to large `HH:MM`.
+  Without seconds the colon blinks.
 - Wi-Fi setup portal (AP `Pixel64x32-Setup`, via WiFiManager)
 - Web UI at `/`, JSON/HTTP API, e.g.
   `GET /api?mode=1&lines=2&l1=BTC%2097k&c1=ffa500&l2=ETH%203.4k&c2=00ffff`
-  (`lines`=1|2|4, `l1`..`l4` text, `c1`..`c4` hex colour, `brt`, `mode`; `text=` is an alias for `l1`)
+  (`mode`=0 clock only, 1 lines; `lines`=1|2|4; `l1`..`l4` text; `c1`..`c4` hex colour;
+  `k1`..`k4`=1/0 make a line a clock; `sec`=1/0 seconds; `brt`; `text=` is an alias for `l1`)
+  e.g. clock on top, text below: `/api?mode=1&lines=2&k1=1&sec=1&l2=Hello`
 - Web OTA at `/update` (same path as stock, so you can flash the vendor .bin back)
 - `git describe` version embedded and shown on boot
 
