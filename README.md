@@ -25,9 +25,15 @@ Button: GPIO32 (module pad 8), shorts to GND when pressed. The `probe` build can
 
 ## Features
 
-- NTP clock (POSIX TZ string, 12/24h, colour), scrolling text, clock + text mode
+- NTP clock (POSIX TZ string, 12/24h, colour)
+- Text mode with 1, 2 or 4 lines, each with its own text and colour.
+  Each line is centred if it fits and scrolls on its own if it doesn't.
+  1 line = large (about 5 chars visible), 2 or 4 lines = small (about 10 chars per line).
+- Clock + line 1 mode
 - Wi-Fi setup portal (AP `Pixel64x32-Setup`, via WiFiManager)
-- Web UI at `/`, JSON/HTTP API: `GET /api?text=Hi&brt=80&mode=1`
+- Web UI at `/`, JSON/HTTP API, e.g.
+  `GET /api?mode=1&lines=2&l1=BTC%2097k&c1=ffa500&l2=ETH%203.4k&c2=00ffff`
+  (`lines`=1|2|4, `l1`..`l4` text, `c1`..`c4` hex colour, `brt`, `mode`; `text=` is an alias for `l1`)
 - Web OTA at `/update` (same path as stock, so you can flash the vendor .bin back)
 - `git describe` version embedded and shown on boot
 

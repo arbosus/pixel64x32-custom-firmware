@@ -24,11 +24,15 @@ struct Settings {
   bool    hour12 = false;
   uint16_t color = 0;          // filled in at runtime (needs dma for color565)
   String  tz = "EST5EDT,M3.2.0,M11.1.0";
-  String  text = "Hello from custom firmware!";
+  uint8_t lines = 1;                         // 1, 2 or 4 text lines
+  String  text[4] = {"Hello from custom firmware!", "Line 2", "Line 3", "Line 4"};
+  uint16_t lineColor[4] = {0xFFFF, 0x07FF, 0xFFE0, 0xF81F};  // white, cyan, yellow, magenta
 } cfg;
 
 static bool screenOn = true;
-static int16_t scrollX = PANEL_W;
+static int16_t scrollX[4] = {PANEL_W, PANEL_W, PANEL_W, PANEL_W};
+static void resetScroll() { for (auto &x : scrollX) x = PANEL_W; }
+static uint8_t validLines(int n) { return n >= 4 ? 4 : (n >= 2 ? 2 : 1); }
 
 // ---------------------------------------------------------------- settings
 static void loadSettings() {
@@ -38,7 +42,10 @@ static void loadSettings() {
   cfg.hour12     = prefs.getBool("h12", cfg.hour12);
   cfg.color      = prefs.getUShort("col", 0xFFE0);
   cfg.tz         = prefs.getString("tz", cfg.tz);
-  cfg.text       = prefs.getString("txt", cfg.text);
+  cfg.lines      = validLines(prefs.getUChar("nl", cfg.lines));
+  cfg.text[0]    = prefs.getString("txt", cfg.text[0]);   // key kept from v0.1.x
+  for (int i = 1; i < 4; i++) cfg.text[i] = prefs.getString(("txt" + String(i)).c_str(), cfg.text[i]);
+  for (int i = 0; i < 4; i++) cfg.lineColor[i] = prefs.getUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
   prefs.end();
 }
 
@@ -49,7 +56,10 @@ static void saveSettings() {
   prefs.putBool("h12", cfg.hour12);
   prefs.putUShort("col", cfg.color);
   prefs.putString("tz", cfg.tz);
-  prefs.putString("txt", cfg.text);
+  prefs.putUChar("nl", cfg.lines);
+  prefs.putString("txt", cfg.text[0]);
+  for (int i = 1; i < 4; i++) prefs.putString(("txt" + String(i)).c_str(), cfg.text[i]);
+  for (int i = 0; i < 4; i++) prefs.putUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
   prefs.end();
 }
 
@@ -124,7 +134,7 @@ static void buttonLoop() {
   }
   if (!last && now && !longFired && millis() - downAt > 30) {
     if (!screenOn) { screenOn = true; dma->setBrightness8(cfg.brightness); }
-    else { cfg.mode = (cfg.mode + 1) % MODE_COUNT; saveSettings(); scrollX = PANEL_W; }
+    else { cfg.mode = (cfg.mode + 1) % MODE_COUNT; saveSettings(); resetScroll(); }
   }
   last = now;
 }
@@ -146,13 +156,33 @@ static void drawClock(int y, uint8_t size) {
   dma->print(buf);
 }
 
-static void drawScroll(int y) {
-  dma->setTextSize(1);
-  dma->setTextColor(dma->color565(255, 255, 255));
-  dma->setCursor(scrollX, y);
-  dma->print(cfg.text);
-  int w = cfg.text.length() * 6;
-  if (--scrollX < -w) scrollX = PANEL_W;
+// Draw text line i at row y. Centered if it fits, otherwise scrolls on its own.
+static void drawLine(int i, int y, uint8_t size) {
+  const String &s = cfg.text[i];
+  if (!s.length()) return;
+  int w = s.length() * 6 * size;
+  dma->setTextSize(size);
+  dma->setTextColor(cfg.lineColor[i]);
+  if (w <= PANEL_W + size) {                 // trailing glyph gap doesn't count
+    dma->setCursor((PANEL_W - w + size) / 2, y);
+    dma->print(s);
+    return;
+  }
+  dma->setCursor(scrollX[i], y);
+  dma->print(s);
+  if (--scrollX[i] < -w) scrollX[i] = PANEL_W;
+}
+
+// Layouts on the 64x32 panel (default font cell is 6x8 px per size step):
+//   1 line : size 2, 16 px tall, ~5 chars visible, vertically centered
+//   2 lines: size 1, two 16 px bands, ~10 chars each
+//   4 lines: size 1, four 8 px rows, ~10 chars each
+static void drawLines() {
+  switch (cfg.lines) {
+    case 1: drawLine(0, 9, 2); break;
+    case 2: drawLine(0, 4, 1); drawLine(1, 20, 1); break;
+    default: for (int i = 0; i < 4; i++) drawLine(i, i * 8, 1); break;
+  }
 }
 
 static void render() {
@@ -164,8 +194,8 @@ static void render() {
   dma->clearScreen();   // single-buffered; fine for 64x32 text
   switch (cfg.mode) {
     case MODE_CLOCK:      drawClock(9, 2); break;
-    case MODE_TEXT:       drawScroll(12); break;
-    case MODE_CLOCK_TEXT: drawClock(2, 2); drawScroll(22); break;
+    case MODE_TEXT:       drawLines(); break;
+    case MODE_CLOCK_TEXT: drawClock(2, 2); drawLine(0, 22, 1); break;
   }
 }
 
@@ -174,15 +204,19 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta
 <title>Pixel64x32</title><style>body{font-family:sans-serif;max-width:420px;margin:2em auto}input,select{width:100%;padding:6px;margin:4px 0 12px}</style></head><body>
 <h2>Pixel64x32 custom</h2><p>Version: %VER%</p>
 <form action=/save method=post>
-Mode<select name=mode><option value=0>Clock</option><option value=1>Text</option><option value=2>Clock + text</option></select>
-Text<input name=text value="%TEXT%">
+Mode<select name=mode id=mode><option value=0>Clock</option><option value=1>Text</option><option value=2>Clock + line 1</option></select>
+Text lines<select name=lines id=lines onchange=sh()><option value=1>1 (large)</option><option value=2>2</option><option value=4>4</option></select>
+%LINES%
 Brightness (0-255)<input type=number name=brt min=0 max=255 value=%BRT%>
 Clock color<input type=color name=col value="%COL%">
 POSIX TZ<input name=tz value="%TZ%">
 <label><input type=checkbox name=h12 style=width:auto %H12%> 12-hour</label><br><br>
 <input type=submit value=Save></form>
 <p><a href=/update>Firmware update</a> &middot; <a href=/reboot>Reboot</a> &middot; <a href=/wifireset>Reset WiFi</a></p>
-<script>document.querySelector('select').value='%MODE%'</script></body></html>)HTML";
+<script>
+document.getElementById('mode').value='%MODE%';document.getElementById('lines').value='%NL%';
+function sh(){var n=+document.getElementById('lines').value;for(var i=1;i<=4;i++)document.getElementById('r'+i).style.display=i<=n?'':'none'}sh();
+</script></body></html>)HTML";
 
 static const char UPDATE_HTML[] PROGMEM = R"HTML(<!doctype html><html><body style="font-family:sans-serif;max-width:420px;margin:2em auto">
 <h2>Firmware update</h2><form method=post action=/update enctype=multipart/form-data>
@@ -201,7 +235,16 @@ static String htmlEscape(const String &s) {
 static void handleRoot() {
   String p = FPSTR(INDEX_HTML);
   p.replace("%VER%", FW_VERSION);
-  p.replace("%TEXT%", htmlEscape(cfg.text));
+  String rows;
+  for (int i = 0; i < 4; i++) {
+    String n = String(i + 1);
+    rows += "<div id=r" + n + ">Line " + n +
+            "<div style=display:flex;gap:6px><input name=l" + n + " value=\"" + htmlEscape(cfg.text[i]) +
+            "\"><input type=color name=c" + n + " value=\"" + hexColor(cfg.lineColor[i]) +
+            "\" style=width:60px></div></div>";
+  }
+  p.replace("%LINES%", rows);
+  p.replace("%NL%", String(cfg.lines));
   p.replace("%BRT%", String(cfg.brightness));
   p.replace("%COL%", hexColor(cfg.color));
   p.replace("%TZ%", htmlEscape(cfg.tz));
@@ -212,15 +255,31 @@ static void handleRoot() {
 
 static void applyTz() { setenv("TZ", cfg.tz.c_str(), 1); tzset(); }
 
+static uint16_t parseColor(const String &s) {      // "#rrggbb" or "rrggbb"
+  long v = strtol(s.c_str() + (s.startsWith("#") ? 1 : 0), nullptr, 16);
+  return dma->color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
+
+// Shared by the form and the API: lines=1|2|4, l1..l4 text, c1..c4 colors, text= alias for l1
+static bool applyLineArgs() {
+  bool changed = false;
+  if (server.hasArg("lines")) { cfg.lines = validLines(server.arg("lines").toInt()); changed = true; }
+  if (server.hasArg("text"))  { cfg.text[0] = server.arg("text"); changed = true; }
+  for (int i = 0; i < 4; i++) {
+    String n = String(i + 1);
+    if (server.hasArg("l" + n)) { cfg.text[i] = server.arg("l" + n); changed = true; }
+    if (server.hasArg("c" + n)) { cfg.lineColor[i] = parseColor(server.arg("c" + n)); changed = true; }
+  }
+  if (changed) resetScroll();
+  return changed;
+}
+
 static void handleSave() {
   if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
-  if (server.hasArg("text")) { cfg.text = server.arg("text"); scrollX = PANEL_W; }
+  applyLineArgs();
   if (server.hasArg("brt"))  cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255);
   if (server.hasArg("tz"))   { cfg.tz = server.arg("tz"); applyTz(); }
-  if (server.hasArg("col")) {
-    long v = strtol(server.arg("col").c_str() + 1, nullptr, 16);
-    cfg.color = dma->color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
-  }
+  if (server.hasArg("col"))  cfg.color = parseColor(server.arg("col"));
   cfg.hour12 = server.hasArg("h12");
   if (screenOn) dma->setBrightness8(cfg.brightness);
   saveSettings();
@@ -228,13 +287,14 @@ static void handleSave() {
   server.send(303);
 }
 
-// GET /api?text=...&brt=..&mode=..   -> JSON state
+// GET /api?lines=2&l1=...&l2=...&c1=ff0000&brt=..&mode=..   -> JSON state
 static void handleApi() {
-  if (server.hasArg("text")) { cfg.text = server.arg("text"); scrollX = PANEL_W; }
+  applyLineArgs();
   if (server.hasArg("brt"))  { cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255); dma->setBrightness8(cfg.brightness); }
   if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
   if (server.args()) saveSettings();
   String j = "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
+             ",\"lines\":" + String(cfg.lines) +
              ",\"brightness\":" + String(cfg.brightness) + ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   server.send(200, "application/json", j);
 }
