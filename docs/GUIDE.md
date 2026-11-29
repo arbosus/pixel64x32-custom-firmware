@@ -1,6 +1,6 @@
 # Pixel64x32 Custom Firmware — Complete Guide
 
-For firmware v0.8.0.
+For firmware v0.8.1.
 
 - [Overview](#overview)
 - [Building and flashing](#building-and-flashing)
@@ -156,6 +156,9 @@ Every change is a GET to `http://<panel-ip>/api?` with any mix of the parameters
 | `y1`…`y4` | 0, 1 | Line type: 0 = Text, 1 = Clock (`k1`…`k4` = 1/0 also work) | Yes |
 | `sec` | 0, 1 | Show seconds on every clock | Yes |
 | `brt` | 0–255 | Brightness | Yes |
+| `h12` | 0, 1 | 12-hour clock | Yes |
+| `screen` | 0, 1 | Screen off / on (brightness is kept) | No |
+| `reboot` | 1 | Restarts the panel | — |
 | `t1`…`t4` | Unix time (s) | Timer end time; 0 clears | No |
 | `r1`…`r4` | seconds | Timer by time remaining; 0 clears | No |
 | `n1`…`n4` | text | Timer label | No |
@@ -163,7 +166,7 @@ Every change is a GET to `http://<panel-ip>/api?` with any mix of the parameters
 | `fp1`…`fp4` | 50–5000 | Flash speed, ms per on and per off step (default 500) | No |
 | `alert`, `aline`, `acolor`, `adur`, `aflash`, `aclear` | see [Alerts](#alerts) | Temporary message on a line | No |
 
-12-hour, time zone and the Clock-only color are set on the settings page, not through `/api`. Saved settings survive a restart; timers, flashing and alerts don't, and they don't wear the flash memory.
+Time zone and the Clock-only color are set on the settings page, not through `/api`. Saved settings survive a restart; timers, flashing and alerts don't, and they don't wear the flash memory.
 
 **Encoding:** spaces and symbols must be URL-encoded (`Door open` → `Door%20open`). Browsers do this for you; in Home Assistant use `| urlencode`.
 
@@ -186,12 +189,14 @@ Every change is a GET to `http://<panel-ip>/api?` with any mix of the parameters
 
 ```json
 {
-  "version": "v0.8.0",
+  "version": "v0.8.1",
   "mode": 1,
   "lines": 2,
   "seconds": false,
+  "hour12": true,
+  "screen": true,
   "lines_detail": [
-    {"line": 1, "type": "clock", "end": 0, "remaining": 0, "label": "", "flash": false, "flash_ms": 500, "alert": false}
+    {"line": 1, "type": "clock", "text": "Hello", "end": 0, "remaining": 0, "label": "", "flash": false, "flash_ms": 500, "alert": false}
   ],
   "brightness": 60,
   "ip": "192.168.1.50",
@@ -330,6 +335,22 @@ From Node-RED: an **mqtt out** node with topic `pixeldisplay1/cmd`, fed a messag
 - **Saving:** the same rules as HTTP. Text and settings are saved to flash; timers, flashing and alerts aren't.
 - **Broker down:** the panel retries every 5 s, backing off to once a minute. Each attempt can pause the display for up to about 3 s while it waits for the broker.
 - **HTTP still works** alongside MQTT; use either or both.
+
+**Home Assistant discovery:** with Home Assistant's MQTT integration on the same broker, the panel appears by itself under Settings → Devices & services → MQTT, named after its base topic (e.g. `pixeldisplay1`). No YAML is needed.
+
+| Entity | Type | Does |
+| --- | --- | --- |
+| Screen | Light | On/off and brightness |
+| Mode | Select | Clock only / Lines |
+| Lines | Number | 1–4 |
+| Line 1–4 | Text | The line's text |
+| Line 1–4 type | Select | Text / Clock |
+| Show seconds | Switch | Seconds on every clock |
+| 12-hour clock | Switch | 12-hour with AM/PM |
+| Restart | Button | Restarts the panel |
+| IP address | Sensor (diagnostic) | The panel's current IP |
+
+Timers, flashing and alerts aren't entities; send them with `mqtt.publish` as above. If you change the base topic, the device is announced again under the new name; delete the old one in Home Assistant.
 
 ## Home Assistant
 

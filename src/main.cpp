@@ -59,6 +59,7 @@ struct Settings {
 } cfg;
 
 static bool screenOn = true;
+static uint32_t rebootAt = 0;          // set by reboot=1
 
 // Countdown timers, one slot per line, pushed by Home Assistant (or anything) via /api.
 // Kept in RAM only: after a reboot the next HA update fills them again.
@@ -199,10 +200,12 @@ static void buttonLoop() {
     longFired = true;
     screenOn = !screenOn;
     dma->setBrightness8(screenOn ? cfg.brightness : 0);
+    mqttPublishState();
   }
   if (!last && now && !longFired && millis() - downAt > 30) {
     if (!screenOn) { screenOn = true; dma->setBrightness8(cfg.brightness); }
     else { cfg.mode = (cfg.mode + 1) % MODE_COUNT; saveSettings(); resetScroll(); }
+    mqttPublishState();
   }
   last = now;
 }
@@ -640,7 +643,13 @@ static void applyCommand() {
   bool save = applyLineArgs(false);
   if (argHas("brt"))  { cfg.brightness = constrain(argGet("brt").toInt(), 0, 255); if (screenOn) dma->setBrightness8(cfg.brightness); save = true; }
   if (argHas("mode")) { cfg.mode = argGet("mode").toInt() % MODE_COUNT; save = true; }
-  if (save) saveSettings();          // timer/flash/alert-only updates don't wear the flash
+  if (argHas("h12"))  { cfg.hour12 = argGet("h12").toInt() != 0; save = true; }
+  if (argHas("screen")) {                                  // after brt, so "screen=1&brt=80" uses the new level
+    screenOn = argGet("screen").toInt() != 0;
+    dma->setBrightness8(screenOn ? cfg.brightness : 0);
+  }
+  if (argHas("reboot") && argGet("reboot") == "1") rebootAt = millis() + 800;   // after the reply goes out
+  if (save) saveSettings();          // timer/flash/alert/screen-only updates don't wear the flash
 }
 
 static String stateJson() {
@@ -650,6 +659,7 @@ static String stateJson() {
     tj += String(i ? "," : "") + "{\"line\":" + String(i + 1) +
           ",\"type\":\"" + (cfg.lineType[i] == LT_CLOCK ? "clock" : "text") +
           "\",\"end\":" + String((long)timers[i].end) + ",\"remaining\":" + String(rem) +
+          ",\"text\":\"" + jsonEscape(cfg.text[i]) + "\"" +
           ",\"label\":\"" + jsonEscape(timers[i].label) + "\"" +
           ",\"flash\":" + (flashUntil[i] == 0 ? String("false") : flashUntil[i] == FLASH_FOREVER ? String("true")
                             : String((long)(flashUntil[i] - millis()) / 1000)) +
@@ -659,6 +669,7 @@ static String stateJson() {
   tj += "]";
   return "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
          ",\"lines\":" + String(cfg.lines) + ",\"seconds\":" + String(cfg.seconds ? "true" : "false") +
+         ",\"hour12\":" + String(cfg.hour12 ? "true" : "false") + ",\"screen\":" + String(screenOn ? "true" : "false") +
          ",\"lines_detail\":" + tj + ",\"brightness\":" + String(cfg.brightness) +
          ",\"ip\":\"" + WiFi.localIP().toString() + "\"" +
          ",\"mqtt\":" + String(mqtt.connected() ? "true" : "false") + "}";
@@ -719,11 +730,49 @@ static void mqttSetup() {
   while (mqBase.endsWith("/")) mqBase.remove(mqBase.length() - 1);
   mqtt.setServer(cfg.mqHost.c_str(), cfg.mqPort);   // keeps the pointer: cfg.mqHost must not change without calling this again
   mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(2048);                         // state JSON is ~900 bytes, more with long alert text
+  mqtt.setBufferSize(4096);                         // state JSON with 4 long lines + discovery configs
   mqtt.setSocketTimeout(2);
   mqttNet.setTimeout(2);
   mqLastTry = 0;
   mqRetryMs = 5000;
+}
+
+// Home Assistant MQTT discovery: one device with its entities, announced (retained)
+// on homeassistant/<component>/pixel64x32_<mac>/<object>/config at every connect.
+// Every entity commands through <base>/cmd with the same query strings as /api.
+static void mqttPublishDiscovery() {
+  String node = "pixel64x32_" + macSuffix();
+  String devName;
+  if (cfg.mqTopic.length()) devName = mqBase.substring(mqBase.lastIndexOf('/') + 1);
+  else devName = "Pixel64x32 " + macSuffix();
+  String dev = "\"dev\":{\"ids\":[\"" + node + "\"],\"name\":\"" + jsonEscape(devName) +
+               "\",\"mdl\":\"Pixel64x32\",\"mf\":\"GeekMagic\",\"sw\":\"" FW_VERSION "\",\"cu\":\"http://" +
+               WiFi.localIP().toString() + "/\"}";
+  auto pub = [&](const char *comp, const String &obj, const String &body, bool state, bool cmd) {
+    String topic = String("homeassistant/") + comp + "/" + node + "/" + obj + "/config";
+    String j = "{\"~\":\"" + mqBase + "\",\"uniq_id\":\"" + node + "_" + obj + "\",\"avty_t\":\"~/status\"," + dev;
+    if (state) j += ",\"stat_t\":\"~/state\"";
+    if (cmd)   j += ",\"cmd_t\":\"~/cmd\"";
+    j += "," + body + "}";
+    mqtt.publish(topic.c_str(), j.c_str(), true);
+    mqtt.loop();
+  };
+
+  pub("light", "screen", R"J("name":"Screen","schema":"template","command_on_template":"screen=1{% if brightness is defined %}&brt={{ brightness }}{% endif %}","command_off_template":"screen=0","state_template":"{{ 'on' if value_json.screen else 'off' }}","brightness_template":"{{ value_json.brightness }}")J", true, true);
+  pub("select", "mode", R"J("name":"Mode","options":["Clock only","Lines"],"cmd_tpl":"mode={{ 0 if value == 'Clock only' else 1 }}","val_tpl":"{{ 'Clock only' if value_json.mode == 0 else 'Lines' }}")J", true, true);
+  pub("number", "lines", R"J("name":"Lines","min":1,"max":4,"step":1,"mode":"box","cmd_tpl":"lines={{ value | int }}","val_tpl":"{{ value_json.lines }}")J", true, true);
+  for (int i = 1; i <= 4; i++) {
+    String n = String(i), k = String(i - 1);
+    pub("text", "line" + n, "\"name\":\"Line " + n + "\",\"max\":255,\"cmd_tpl\":\"l" + n +
+        "={{ value | urlencode }}\",\"val_tpl\":\"{{ value_json.lines_detail[" + k + "].text }}\"", true, true);
+    pub("select", "line" + n + "_type", "\"name\":\"Line " + n + " type\",\"options\":[\"Text\",\"Clock\"],\"cmd_tpl\":\"y" + n +
+        "={{ 1 if value == 'Clock' else 0 }}\",\"val_tpl\":\"{{ 'Clock' if value_json.lines_detail[" + k +
+        "].type == 'clock' else 'Text' }}\"", true, true);
+  }
+  pub("switch", "seconds", R"J("name":"Show seconds","pl_on":"sec=1","pl_off":"sec=0","stat_on":"ON","stat_off":"OFF","val_tpl":"{{ 'ON' if value_json.seconds else 'OFF' }}")J", true, true);
+  pub("switch", "hour12", R"J("name":"12-hour clock","pl_on":"h12=1","pl_off":"h12=0","stat_on":"ON","stat_off":"OFF","val_tpl":"{{ 'ON' if value_json.hour12 else 'OFF' }}")J", true, true);
+  pub("button", "restart", R"J("name":"Restart","pl_prs":"reboot=1","dev_cla":"restart","ent_cat":"config")J", false, true);
+  pub("sensor", "ip", R"J("name":"IP address","val_tpl":"{{ value_json.ip }}","ent_cat":"diagnostic")J", true, false);
 }
 
 // Topics: <base>/cmd (subscribe), <base>/state (retained JSON), <base>/status (online/offline, retained)
@@ -741,6 +790,7 @@ static void mqttLoop() {
     mqRetryMs = 5000;
     mqtt.publish(will.c_str(), "online", true);
     mqtt.subscribe((mqBase + "/cmd").c_str());
+    mqttPublishDiscovery();
     mqttPublishState();
   }
   mqtt.loop();
@@ -819,6 +869,7 @@ void setup() {
 void loop() {
   server.handleClient();
   mqttLoop();
+  if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) ESP.restart();
 #ifdef PROBE_BUTTON
   probeLoop();
   delay(10);

@@ -65,6 +65,7 @@ Button: GPIO32 (module pad 8), shorts to GND when pressed. The `probe` build can
   fast red alert on line 2 for 30 s: `/api?alert=Door%20open&aline=2&adur=30&aflash=150`
   e.g. clock on top, text below: `/api?mode=1&lines=2&y1=1&y2=0&sec=1`
 - **MQTT**: the same commands as `/api`, published to `<base>/cmd`; state JSON on `<base>/state`, `online`/`offline` on `<base>/status` (set the broker on the settings page; see the guide)
+- **Home Assistant MQTT discovery**: shows up as a device with Screen (light), Mode, Lines, Line 1-4 text and type, Show seconds, 12-hour, Restart and IP entities
 - Web OTA at `/update` (same path as stock, so you can flash the vendor .bin back)
 - `git describe` version embedded and shown on boot
 
