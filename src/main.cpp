@@ -174,13 +174,13 @@ static void drawLine(int i, int y, uint8_t size) {
 }
 
 // Layouts on the 64x32 panel (default font cell is 6x8 px per size step):
-//   1 line : size 2, 16 px tall, ~5 chars visible, vertically centered
-//   2 lines: size 1, two 16 px bands, ~10 chars each
+//   1 line : size 2 (16 px cell, 14 px glyph), ~5 chars, vertically centered
+//   2 lines: size 2, one per 16 px half, ~5 chars each
 //   4 lines: size 1, four 8 px rows, ~10 chars each
 static void drawLines() {
   switch (cfg.lines) {
-    case 1: drawLine(0, 9, 2); break;
-    case 2: drawLine(0, 4, 1); drawLine(1, 20, 1); break;
+    case 1: drawLine(0, 9, 2); break;                       // (32 - 14) / 2
+    case 2: drawLine(0, 1, 2); drawLine(1, 17, 2); break;   // centered in each half
     default: for (int i = 0; i < 4; i++) drawLine(i, i * 8, 1); break;
   }
 }
@@ -205,7 +205,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta
 <h2>Pixel64x32 custom</h2><p>Version: %VER%</p>
 <form action=/save method=post>
 Mode<select name=mode id=mode><option value=0>Clock</option><option value=1>Text</option><option value=2>Clock + line 1</option></select>
-Text lines<select name=lines id=lines onchange=sh()><option value=1>1 (large)</option><option value=2>2</option><option value=4>4</option></select>
+Text lines<select name=lines id=lines onchange=sh()><option value=1>1</option><option value=2>2</option><option value=4>4</option></select>
 %LINES%
 Brightness (0-255)<input type=number name=brt min=0 max=255 value=%BRT%>
 Clock color<input type=color name=col value="%COL%">

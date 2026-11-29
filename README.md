@@ -28,7 +28,7 @@ Button: GPIO32 (module pad 8), shorts to GND when pressed. The `probe` build can
 - NTP clock (POSIX TZ string, 12/24h, colour)
 - Text mode with 1, 2 or 4 lines, each with its own text and colour.
   Each line is centred if it fits and scrolls on its own if it doesn't.
-  1 line = large (about 5 chars visible), 2 or 4 lines = small (about 10 chars per line).
+  1 or 2 lines = 16 px text (about 5 chars per line), 4 lines = 8 px text (about 10 chars per line).
 - Clock + line 1 mode
 - Wi-Fi setup portal (AP `Pixel64x32-Setup`, via WiFiManager)
 - Web UI at `/`, JSON/HTTP API, e.g.
