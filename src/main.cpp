@@ -152,13 +152,8 @@ static void displayInit() {
   dma->clearScreen();
 }
 
-static void showStatus(const char *l1, const char *l2 = nullptr, uint16_t c = 0x07FF) {
-  dma->clearScreen();
-  dma->setTextSize(1);
-  dma->setTextColor(c);
-  dma->setCursor(1, 4);  dma->print(l1);
-  if (l2) { dma->setCursor(1, 18); dma->print(l2); }
-}
+// Boot/status screens: a title row plus a value, centered; defined after the text helpers below.
+static void showStatus(const char *title, const char *value = nullptr, uint16_t c = 0x07FF);
 
 // ---------------------------------------------------------------- button probe
 #ifdef PROBE_BUTTON
@@ -241,6 +236,32 @@ static void drawText(int x, int y, const char *s, FontSz f, uint16_t color) {
 
 static void drawCentered(int y, const char *s, FontSz f, uint16_t color) {
   drawText((PANEL_W - textWidth(s, f)) / 2, y, s, f, color);
+}
+
+// Up to 3 centered rows of the 8 px font (10 characters each) at y = 2, 12, 22.
+static void showRows(const char *r1, const char *r2, const char *r3, uint16_t c) {
+  dma->clearScreen();
+  const char *rows[3] = {r1, r2, r3};
+  for (int i = 0; i < 3; i++) if (rows[i] && *rows[i]) drawCentered(2 + i * 10, rows[i], F8, c);
+}
+
+// A value too long for one row (an IP, a version, the setup network name) goes on
+// two rows, split after the last '.' or before the last '-' that fits:
+//   "192.168.60.21" -> "192.168." / "60.21"     "v0.8.0-dirty" -> "v0.8.0" / "-dirty"
+static void showStatus(const char *title, const char *value, uint16_t c) {
+  const int maxc = PANEL_W / 6;                        // 10 characters per row
+  if (!value || !*value) { showRows(title, nullptr, nullptr, c); return; }
+  String v = value;
+  if ((int)v.length() <= maxc) { showRows(title, v.c_str(), nullptr, c); return; }
+  int cut = -1;
+  for (int i = maxc; i > 0; i--) {
+    if (v[i - 1] == '.') { cut = i; break; }           // keep the dot on the first row
+    if (i < (int)v.length() && v[i] == '-') { cut = i; break; }   // dash starts the second row
+  }
+  if (cut <= 0) cut = maxc;
+  String a = v.substring(0, cut), b = v.substring(cut);
+  if ((int)b.length() > maxc) b = b.substring(0, maxc);
+  showRows(title, a.c_str(), b.c_str(), c);
 }
 
 // Clock in a row. 24 h shows a leading zero ("09:05"); 12 h doesn't ("9:05 PM").
@@ -780,11 +801,11 @@ void setup() {
   if (digitalRead(BUTTON_PIN) == LOW) wm.resetSettings();   // hold at boot = re-setup WiFi
 #endif
   showStatus("WiFi AP:", "Pixel64x32", 0xFFE0);
-  wm.setAPCallback([](WiFiManager *) { showStatus("Join WiFi", "Pixel64x32-", 0xFFE0); });
+  wm.setAPCallback([](WiFiManager *) { showStatus("Join WiFi", "Pixel64x32-Setup", 0xFFE0); });
   if (!wm.autoConnect("Pixel64x32-Setup")) ESP.restart();
 
   String ip = WiFi.localIP().toString();
-  showStatus("IP:", ip.c_str(), 0x07E0);
+  showStatus("IP address", ip.c_str(), 0x07E0);
   configTzTime(cfg.tz.c_str(), "pool.ntp.org", "time.nist.gov");
   webSetup();
   mqttSetup();
