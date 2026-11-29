@@ -1,0 +1,68 @@
+# Home Assistant -> Pixel64x32: show the soonest Alexa timer on one panel line.
+#
+# Needs the Alexa Media Player integration (it creates sensor.<echo>_next_timer).
+# The panel counts down by itself; HA only sends the end time and label when a
+# timer starts, changes or ends (and every 5 min, in case the panel rebooted).
+#
+# 1. Pick the panel line for timers (pixel_line below). While a timer runs it
+#    shows the countdown; otherwise it shows its normal text or clock.
+# 2. Set up the pixeldisplay helpers and REST commands from
+#    docs/home-assistant-rest-commands.yaml, and list the panels to show
+#    timers on in pixel_displays below.
+# 3. Replace sensor.kitchen_next_timer with your Echo timer sensor(s), in BOTH
+#    lists below (Developer tools -> States, search "next_timer").
+# 4. Create the automation (Settings -> Automations -> Edit in YAML).
+
+# rest_command: see docs/home-assistant-rest-commands.yaml
+
+# ---------------------------------------------------------- automation
+alias: Pixel64x32 - Alexa timer
+mode: restart
+triggers:
+  - trigger: state
+    entity_id:                       # list 1: your timer sensors
+      - sensor.kitchen_next_timer
+      - sensor.living_room_next_timer
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: "/5"
+variables:
+  pixel_displays:                    # panels to show the timer on
+    - pixeldisplay1
+  pixel_line: 2                      # which panel line is the Timer line (1-4)
+  timer_sensors:                     # list 2: the same sensors
+      - sensor.kitchen_next_timer
+      - sensor.living_room_next_timer
+actions:
+  - variables:
+      soonest: >
+        {% set ns = namespace(end=0, label='') %}
+        {% set nowts = now().timestamp() %}
+        {% for s in timer_sensors %}
+          {% set e = as_timestamp(states(s), 0) | int(0) %}
+          {% if e > nowts - 15 and (ns.end == 0 or e < ns.end) %}
+            {% set sa = state_attr(s, 'sorted_active') %}
+            {% set lst = (sa | from_json) if sa is string else (sa or []) %}
+            {% set ns.end = e %}
+            {% set ns.label = '' %}
+            {% if lst | count > 0 %}
+              {# older Alexa Media Player: [id, {...}] pairs; newer: plain {...} #}
+              {% set first = lst[0] %}
+              {% set t = first if first is mapping else (first[1] if first | count > 1 else {}) %}
+              {% set lbl = (t.get('timerLabel') or '') if t is mapping else '' %}
+              {% set ns.label = lbl[:1] | upper ~ lbl[1:] %}   {# "pasta" -> "Pasta" #}
+            {% endif %}
+          {% endif %}
+        {% endfor %}
+        {{ {'end': ns.end, 'label': ns.label} }}
+  - repeat:
+      for_each: "{{ pixel_displays }}"
+      sequence:
+        - action: rest_command.pixel64x32_timer
+          continue_on_error: true    # one panel offline doesn't block the other
+          data:
+            display: "{{ repeat.item }}"
+            line: "{{ pixel_line }}"
+            end: "{{ soonest.end }}"
+            label: "{{ soonest.label }}"

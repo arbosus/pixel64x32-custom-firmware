@@ -1,0 +1,90 @@
+# Home Assistant -> Pixel64x32: current weather as text on one panel line.
+#
+# Shows e.g. "Partly cloudy 45F", coloured by condition (sunny = yellow,
+# rain = blue, ...). Too long for the line? It scrolls.
+# Alexa timers sent to the same line still take over while they run,
+# then the weather comes back.
+#
+# 1. Replace weather.forecast_home with your weather entity, in BOTH places
+#    below (Developer tools -> States, search "weather.").
+# 2. Set up the pixeldisplay helpers and REST commands from
+#    docs/home-assistant-rest-commands.yaml; list the panels in pixel_displays.
+# 3. Create the automation (Settings -> Automations -> Create -> Edit in YAML).
+#
+# The panel saves line text to flash, so this only sends when the condition or
+# temperature changes (plus hourly and at HA start), not on a fast schedule.
+
+# rest_command: see docs/home-assistant-rest-commands.yaml
+
+# ---------------------------------------------------------- automation
+alias: Pixel64x32 - Weather line
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: weather.forecast_home          # place 1: your weather entity
+  - trigger: state
+    entity_id: weather.forecast_home          # (temperature changes)
+    attribute: temperature
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    hours: "/1"
+variables:
+  pixel_displays:                             # panels to show the weather on
+    - pixeldisplay1
+  pixel_line: 2
+  weather_entity: weather.forecast_home       # place 2: same entity
+actions:
+  - condition: template
+    value_template: "{{ states(weather_entity) not in ['unknown', 'unavailable'] }}"
+  - variables:
+      cond: "{{ states(weather_entity) }}"
+      names:
+        clear-night: Clear
+        cloudy: Cloudy
+        exceptional: Alert
+        fog: Fog
+        hail: Hail
+        lightning: Storms
+        lightning-rainy: T-storms
+        partlycloudy: Partly cloudy
+        pouring: Heavy rain
+        rainy: Rain
+        snowy: Snow
+        snowy-rainy: Sleet
+        sunny: Sunny
+        windy: Windy
+        windy-variant: Windy
+      colors:                                  # hex, no '#'
+        clear-night: 8080ff
+        cloudy: c0c0c0
+        exceptional: ff0000
+        fog: a0a0a0
+        hail: 80ffff
+        lightning: ffff00
+        lightning-rainy: ffff00
+        partlycloudy: ffe080
+        pouring: 0060ff
+        rainy: 40a0ff
+        snowy: ffffff
+        snowy-rainy: a0e0ff
+        sunny: ffc000
+        windy: 80ffc0
+        windy-variant: 80ffc0
+      temp: "{{ state_attr(weather_entity, 'temperature') }}"
+      unit: "{{ (state_attr(weather_entity, 'temperature_unit') or '') | replace('°', '') }}"
+      text: >-
+        {{ names.get(cond, cond | replace('-', ' ') | capitalize) }}
+        {%- set tt = temp | float(none) %}
+        {%- if tt is not none %} {{ tt | round(0) | int }}{{ unit }}{% endif %}
+      color: "{{ colors.get(cond, 'ffffff') }}"
+  - repeat:
+      for_each: "{{ pixel_displays }}"
+      sequence:
+        - action: rest_command.pixel64x32_text
+          continue_on_error: true
+          data:
+            display: "{{ repeat.item }}"
+            line: "{{ pixel_line }}"
+            text: "{{ text }}"
+            color: "{{ color }}"

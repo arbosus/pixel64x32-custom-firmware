@@ -9,15 +9,18 @@
 #include <Preferences.h>
 #include <WiFiManager.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include <U8g2_for_Adafruit_GFX.h>
 #include <time.h>
 #include "board.h"
 
 static MatrixPanel_I2S_DMA *dma = nullptr;
+static U8G2_FOR_ADAFRUIT_GFX u8f;            // 12 px font renderer on top of the panel
 static WebServer server(80);
 static Preferences prefs;
 
 // "Clock + line 1" from v0.1/v0.2 is gone: set line 1 to Clock in Lines mode instead.
 enum Mode : uint8_t { MODE_CLOCK = 0, MODE_LINES = 1, MODE_COUNT };
+enum LineType : uint8_t { LT_TEXT = 0, LT_CLOCK = 1, LT_TIMER = 2, LT_COUNT };   // LT_TIMER (v0.5) now behaves as text
 
 struct Settings {
   uint8_t brightness = 60;
@@ -26,16 +29,38 @@ struct Settings {
   bool    seconds = false;
   uint16_t color = 0;          // filled in at runtime (needs dma for color565)
   String  tz = "EST5EDT,M3.2.0,M11.1.0";
-  uint8_t lines = 2;                         // 1, 2 or 4 lines
+  uint8_t lines = 2;                         // 1-4 lines
   String  text[4] = {"Hello from custom firmware!", "Line 2", "Line 3", "Line 4"};
-  bool    isClock[4] = {true, false, false, false};   // line shows the time instead of text
+  uint8_t lineType[4] = {1, 0, 0, 0};       // LT_TEXT / LT_CLOCK / LT_TIMER per line
   uint16_t lineColor[4] = {0xFFFF, 0x07FF, 0xFFE0, 0xF81F};  // white, cyan, yellow, magenta
 } cfg;
 
 static bool screenOn = true;
+
+// Countdown timers, one slot per line, pushed by Home Assistant (or anything) via /api.
+// Kept in RAM only: after a reboot the next HA update fills them again.
+struct LineTimer { time_t end = 0; String label; };
+static LineTimer timers[4];
+// Flashing lines (RAM only): 0 = off, FLASH_FOREVER = until turned off, else millis() deadline.
+static const uint32_t FLASH_FOREVER = 0xFFFFFFFF;
+static uint32_t flashUntil[4] = {0, 0, 0, 0};
+static uint16_t flashMs[4] = {500, 500, 500, 500};   // length of each on and off step
+
+// Alerts (RAM only): temporary text that takes over a line, then hands it back.
+struct LineAlert {
+  bool     active = false;
+  String   text;
+  uint16_t color = 0xF800;      // red
+  uint32_t until = 0;           // millis() deadline; 0 = stays until cleared
+  uint16_t flashMs = 0;         // ms per on/off step; 0 = steady
+  int16_t  scrollX = PANEL_W;
+};
+static LineAlert alerts[4];
+
+static const int TIMER_DONE_HOLD = 10;     // blink DONE for 10 s after expiry, then clear
 static int16_t scrollX[4] = {PANEL_W, PANEL_W, PANEL_W, PANEL_W};
 static void resetScroll() { for (auto &x : scrollX) x = PANEL_W; }
-static uint8_t validLines(int n) { return n >= 4 ? 4 : (n >= 2 ? 2 : 1); }
+static uint8_t validLines(int n) { return n < 1 ? 1 : (n > 4 ? 4 : n); }
 
 // ---------------------------------------------------------------- settings
 static void loadSettings() {
@@ -49,7 +74,11 @@ static void loadSettings() {
   cfg.text[0]    = prefs.getString("txt", cfg.text[0]);   // key kept from v0.1.x
   for (int i = 1; i < 4; i++) cfg.text[i] = prefs.getString(("txt" + String(i)).c_str(), cfg.text[i]);
   for (int i = 0; i < 4; i++) cfg.lineColor[i] = prefs.getUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
-  for (int i = 0; i < 4; i++) cfg.isClock[i] = prefs.getBool(("lk" + String(i)).c_str(), cfg.isClock[i]);
+  for (int i = 0; i < 4; i++) {
+    String n = String(i);
+    if (prefs.isKey(("lt" + n).c_str())) cfg.lineType[i] = prefs.getUChar(("lt" + n).c_str()) % LT_COUNT;
+    else if (prefs.isKey(("lk" + n).c_str())) cfg.lineType[i] = prefs.getBool(("lk" + n).c_str()) ? LT_CLOCK : LT_TEXT;  // v0.3 setting
+  }
   cfg.seconds    = prefs.getBool("sec", cfg.seconds);
   prefs.end();
 }
@@ -65,7 +94,7 @@ static void saveSettings() {
   prefs.putString("txt", cfg.text[0]);
   for (int i = 1; i < 4; i++) prefs.putString(("txt" + String(i)).c_str(), cfg.text[i]);
   for (int i = 0; i < 4; i++) prefs.putUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
-  for (int i = 0; i < 4; i++) prefs.putBool(("lk" + String(i)).c_str(), cfg.isClock[i]);
+  for (int i = 0; i < 4; i++) prefs.putUChar(("lt" + String(i)).c_str(), cfg.lineType[i]);
   prefs.putBool("sec", cfg.seconds);
   prefs.end();
 }
@@ -81,6 +110,10 @@ static void displayInit() {
 #endif
   dma = new MatrixPanel_I2S_DMA(mx);
   dma->begin();
+  u8f.begin(*dma);
+  u8f.setFont(u8g2_font_6x13B_tf);
+  u8f.setFontMode(1);          // transparent background
+  u8f.setFontDirection(0);
   dma->setBrightness8(cfg.brightness);
   dma->setTextWrap(false);
   dma->clearScreen();
@@ -148,70 +181,174 @@ static void buttonLoop() {
 #endif
 
 // ---------------------------------------------------------------- rendering
-// Clock in a line slot. y = top of the glyphs, size 1 (8 px row) or 2 (16 px row).
-//   size 1: "HH:MM" or "HH:MM:SS", centered (48 px max)
-//   size 2: "HH:MM" centered (60 px); with seconds, HH:MM large with a narrow
-//           colon plus small seconds bottom-aligned on the right = 63 px wide
+// Three text sizes. `y` is always the top of the row.
+//   F8 : Adafruit GFX built-in 5x7 font, size 1  - 8 px row, 6 px/char, ~10 chars
+//   F12: u8g2 6x13B (bold), cap 9, 10 above / 2 below baseline - 12 px row, 6 px/char, ~10 chars
+//   F16: Adafruit GFX built-in font, size 2 - 16 px row (14 px glyphs), 12 px/char, ~5 chars
+enum FontSz : uint8_t { F8, F12, F16 };
+static const int F12_ASCENT = 10;        // baseline offset from row top for 6x13B
+
+static int textWidth(const char *s, FontSz f) {
+  if (f == F12) return u8f.getUTF8Width(s);
+  int size = (f == F16) ? 2 : 1;
+  return strlen(s) * 6 * size - size;   // no trailing gap after the last glyph
+}
+
+static void drawText(int x, int y, const char *s, FontSz f, uint16_t color) {
+  if (f == F12) {
+    u8f.setForegroundColor(color);
+    u8f.drawUTF8(x, y + F12_ASCENT, s);
+    return;
+  }
+  dma->setTextSize(f == F16 ? 2 : 1);
+  dma->setTextColor(color);
+  dma->setCursor(x, y);
+  dma->print(s);
+}
+
+static void drawCentered(int y, const char *s, FontSz f, uint16_t color) {
+  drawText((PANEL_W - textWidth(s, f)) / 2, y, s, f, color);
+}
+
+// Clock in a row. 24 h shows a leading zero ("09:05"); 12 h doesn't ("9:05 PM").
+//   F8 / F12: "HH:MM[:SS]" or "H:MM[:SS] PM", centered. If the 12 h text with
+//             seconds is too wide (e.g. "12:34:56 PM"), the space is dropped.
+//   F16: 24 h without seconds: "HH:MM" centered (59 px).
+//        Otherwise large H:MM with a narrow colon, plus a small column on the
+//        right: AM/PM on top, seconds on the bottom (63 px with 2-digit hours,
+//        centered when the hour has one digit).
 // Without seconds the colon blinks once a second.
-static void drawClock(int y, uint8_t size, uint16_t color) {
+static void drawClock(int y, FontSz f, uint16_t color) {
   struct tm t;
   if (!getLocalTime(&t, 0)) {
-    dma->setTextSize(1); dma->setTextColor(color);
-    dma->setCursor(11, y + (size == 2 ? 4 : 0)); dma->print("sync...");
+    drawCentered(y + (f == F16 ? 4 : (f == F12 ? 2 : 0)), "sync...", F8, color);
     return;
   }
   int h = t.tm_hour;
+  const char *ampm = (h < 12) ? "AM" : "PM";
   if (cfg.hour12) { h %= 12; if (!h) h = 12; }
   bool colon = cfg.seconds || (t.tm_sec % 2) == 0;
-  char buf[12];
+  char buf[16];
 
-  if (size == 2 && cfg.seconds) {
-    snprintf(buf, sizeof(buf), "%02d%02d%02d", h, t.tm_min, t.tm_sec);
-    const int bigX[4] = {0, 12, 27, 39};
-    for (int k = 0; k < 4; k++) dma->drawChar(bigX[k], y, buf[k], color, color, 2);
-    dma->fillRect(23, y + 3, 2, 2, color);    // narrow colon
-    dma->fillRect(23, y + 9, 2, 2, color);
-    dma->drawChar(52, y + 7, buf[4], color, color, 1);   // seconds, bottom-aligned
-    dma->drawChar(58, y + 7, buf[5], color, color, 1);
+  if (f == F16 && (cfg.seconds || cfg.hour12)) {
+    char hb[3], mb[3], sb[3];
+    snprintf(hb, sizeof(hb), cfg.hour12 ? "%d" : "%02d", h);
+    snprintf(mb, sizeof(mb), "%02d", t.tm_min);
+    snprintf(sb, sizeof(sb), "%02d", t.tm_sec);
+    int nh = strlen(hb);
+    int x = (nh == 1) ? 6 : 0;                 // 51 px wide with one hour digit
+    for (int k = 0; k < nh; k++, x += 12) dma->drawChar(x, y, hb[k], color, color, 2);
+    int cx = x - 1;                            // narrow colon, 2 px
+    if (colon) { dma->fillRect(cx, y + 3, 2, 2, color); dma->fillRect(cx, y + 9, 2, 2, color); }
+    x = cx + 4;
+    for (int k = 0; k < 2; k++, x += 12) dma->drawChar(x, y, mb[k], color, color, 2);
+    int sx = x + 1;                            // small column: 2 chars, 11 px
+    if (cfg.hour12) {
+      dma->drawChar(sx, y, ampm[0], color, color, 1);
+      dma->drawChar(sx + 6, y, ampm[1], color, color, 1);
+    }
+    if (cfg.seconds) {
+      dma->drawChar(sx, y + 7, sb[0], color, color, 1);
+      dma->drawChar(sx + 6, y + 7, sb[1], color, color, 1);
+    }
     return;
   }
 
-  if (size == 1 && cfg.seconds) snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, t.tm_min, t.tm_sec);
-  else snprintf(buf, sizeof(buf), colon ? "%02d:%02d" : "%02d %02d", h, t.tm_min);
-  int w = strlen(buf) * 6 * size;
-  dma->setTextSize(size);
-  dma->setTextColor(color);
-  dma->setCursor((PANEL_W - w + size) / 2, y);
-  dma->print(buf);
+  const char *hf = cfg.hour12 ? "%d" : "%02d";
+  int n = snprintf(buf, sizeof(buf), hf, h);
+  if (f != F16 && cfg.seconds) snprintf(buf + n, sizeof(buf) - n, ":%02d:%02d", t.tm_min, t.tm_sec);
+  else snprintf(buf + n, sizeof(buf) - n, colon ? ":%02d" : " %02d", t.tm_min);
+  if (cfg.hour12) {
+    char withSpace[20];
+    snprintf(withSpace, sizeof(withSpace), "%s %s", buf, ampm);
+    if (textWidth(withSpace, f) <= PANEL_W) { drawCentered(y, withSpace, f, color); return; }
+    strncat(buf, ampm, sizeof(buf) - strlen(buf) - 1);
+  }
+  drawCentered(y, buf, f, color);
 }
 
-// Draw text line i at row y. Centered if it fits, otherwise scrolls on its own.
-static void drawLine(int i, int y, uint8_t size) {
-  if (cfg.isClock[i]) { drawClock(y, size, cfg.lineColor[i]); return; }
-  const String &s = cfg.text[i];
-  if (!s.length()) return;
-  int w = s.length() * 6 * size;
-  dma->setTextSize(size);
-  dma->setTextColor(cfg.lineColor[i]);
-  if (w <= PANEL_W + size) {                 // trailing glyph gap doesn't count
-    dma->setCursor((PANEL_W - w + size) / 2, y);
-    dma->print(s);
+// Plain text for line i. Centered if it fits, otherwise scrolls on its own.
+// Text in a row: centered if it fits, otherwise scrolls using sx as its position.
+static void drawFitOrScroll(const char *s, int y, FontSz f, uint16_t color, int16_t &sx) {
+  if (!*s) return;
+  int w = textWidth(s, f);
+  if (w <= PANEL_W) { drawCentered(y, s, f, color); return; }
+  drawText(sx, y, s, f, color);
+  if (--sx < -w) sx = PANEL_W;
+}
+
+static void drawTextLine(int i, int y, FontSz f) {
+  drawFitOrScroll(cfg.text[i].c_str(), y, f, cfg.lineColor[i], scrollX[i]);
+}
+
+// Countdown for line i:  "<label> M:SS"  (label trimmed to fit, time right-aligned).
+//   >= 1 h  -> "H:MM:SS" (8/12 px) or "1h04" (16 px)
+//   <= 10 s -> red
+//   expired -> blinking "DONE", cleared after TIMER_DONE_HOLD or when HA clears it
+// 16 px rows only fit ~5 chars, so they show the time alone.
+static void drawTimerLine(int i, int y, FontSz f) {
+  LineTimer &tm = timers[i];
+  if (!tm.end) return;
+  time_t now = time(nullptr);
+  if (now < 1600000000) { drawCentered(y, "sync...", f == F16 ? F8 : f, cfg.lineColor[i]); return; }
+  long rem = (long)(tm.end - now);
+  if (rem < -TIMER_DONE_HOLD) { tm.end = 0; tm.label = ""; return; }
+
+  char tbuf[12];
+  uint16_t col = cfg.lineColor[i];
+  if (rem <= 0) {
+    if (now % 2) return;                                     // blink
+    strcpy(tbuf, "DONE");
+    col = dma->color565(255, 0, 0);
+  } else {
+    long h = rem / 3600, m = (rem / 60) % 60, sec = rem % 60;
+    if (h && f == F16)  snprintf(tbuf, sizeof(tbuf), "%ldh%02ld", h, m);
+    else if (h)         snprintf(tbuf, sizeof(tbuf), "%ld:%02ld:%02ld", h, m, sec);
+    else                snprintf(tbuf, sizeof(tbuf), "%ld:%02ld", m, sec);
+    if (rem <= 10) col = dma->color565(255, 0, 0);
+  }
+
+  int tw = textWidth(tbuf, f);
+  if (f == F16 || !tm.label.length()) { drawCentered(y, tbuf, f, col); return; }
+
+  // label on the left, trimmed until it fits beside the time with a 4 px gap
+  String lbl = tm.label;
+  int room = PANEL_W - tw - 4;
+  while (lbl.length() && textWidth(lbl.c_str(), f) > room) lbl.remove(lbl.length() - 1);
+  if (lbl.length()) drawText(0, y, lbl.c_str(), f, cfg.lineColor[i]);
+  drawText(PANEL_W - tw, y, tbuf, f, col);
+}
+
+// A running timer takes over its line, whatever the line's type; when it ends
+// (or is cleared) the line goes back to its text or clock.
+static void drawLine(int i, int y, FontSz f) {
+  if (flashUntil[i]) {                                   // flashMs on / flashMs off
+    if (flashUntil[i] != FLASH_FOREVER && (int32_t)(millis() - flashUntil[i]) >= 0) flashUntil[i] = 0;
+    else if ((millis() / flashMs[i]) & 1) return;
+  }
+  LineAlert &al = alerts[i];
+  if (al.active && al.until && (int32_t)(millis() - al.until) >= 0) al.active = false;   // expired
+  if (al.active) {
+    if (al.flashMs && (millis() / al.flashMs) & 1) return;
+    drawFitOrScroll(al.text.c_str(), y, f, al.color, al.scrollX);
     return;
   }
-  dma->setCursor(scrollX[i], y);
-  dma->print(s);
-  if (--scrollX[i] < -w) scrollX[i] = PANEL_W;
+  if (timers[i].end) { drawTimerLine(i, y, f); if (timers[i].end) return; }
+  if (cfg.lineType[i] == LT_CLOCK) drawClock(y, f, cfg.lineColor[i]);
+  else drawTextLine(i, y, f);
 }
 
-// Layouts on the 64x32 panel (default font cell is 6x8 px per size step):
-//   1 line : size 2 (16 px cell, 14 px glyph), ~5 chars, vertically centered
-//   2 lines: size 2, one per 16 px half, ~5 chars each
-//   4 lines: size 1, four 8 px rows, ~10 chars each
+// Layouts on the 64x32 panel (row tops):
+//   1 line : 16 px, vertically centered           y = 9            (glyphs 9..22)
+//   2 lines: 12 px, each centered in its half     y = 2, 18
+//   3 lines: 12 px + 8 px + 8 px                  y = 1, 14, 23
+//   4 lines: 8 px each                            y = 0, 8, 16, 24
 static void drawLines() {
   switch (cfg.lines) {
-    case 1: drawLine(0, 9, 2); break;                       // (32 - 14) / 2
-    case 2: drawLine(0, 1, 2); drawLine(1, 17, 2); break;   // centered in each half
-    default: for (int i = 0; i < 4; i++) drawLine(i, i * 8, 1); break;
+    case 1: drawLine(0, 9, F16); break;
+    case 2: drawLine(0, 2, F12); drawLine(1, 18, F12); break;
+    case 3: drawLine(0, 1, F12); drawLine(1, 14, F8); drawLine(2, 23, F8); break;
+    default: for (int i = 0; i < 4; i++) drawLine(i, i * 8, F8); break;
   }
 }
 
@@ -223,7 +360,7 @@ static void render() {
   if (!screenOn) return;
   dma->clearScreen();   // single-buffered; fine for 64x32 text
   switch (cfg.mode) {
-    case MODE_CLOCK: drawClock(9, 2, cfg.color); break;   // full-screen clock, centered
+    case MODE_CLOCK: drawClock(9, F16, cfg.color); break;   // full-screen clock, centered
     case MODE_LINES: drawLines(); break;
   }
 }
@@ -234,8 +371,9 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta
 <h2>Pixel64x32 custom</h2><p>Version: %VER%</p>
 <form action=/save method=post>
 Mode<select name=mode id=mode><option value=0>Clock only</option><option value=1>Lines</option></select>
-Lines<select name=lines id=lines onchange=sh()><option value=1>1</option><option value=2>2</option><option value=4>4</option></select>
+Lines<select name=lines id=lines onchange=sh()><option value=1>1</option><option value=2>2</option><option value=3>3</option><option value=4>4</option></select>
 %LINES%
+<p style=font-size:.85em;color:#666>Any line shows a countdown while a timer is sent to it (e.g. from Home Assistant), then returns to its text or clock.</p>
 Brightness (0-255)<input type=number name=brt min=0 max=255 value=%BRT%>
 Clock-only color<input type=color name=col value="%COL%">
 POSIX TZ<input name=tz value="%TZ%">
@@ -246,7 +384,7 @@ POSIX TZ<input name=tz value="%TZ%">
 <script>
 document.getElementById('mode').value='%MODE%';document.getElementById('lines').value='%NL%';
 function sh(){var n=+document.getElementById('lines').value;for(var i=1;i<=4;i++){document.getElementById('r'+i).style.display=i<=n?'':'none';
-document.getElementsByName('l'+i)[0].disabled=document.getElementsByName('k'+i)[0].checked}}sh();
+document.getElementsByName('l'+i)[0].disabled=document.getElementsByName('y'+i)[0].value=='1'}}sh();
 </script></body></html>)HTML";
 
 static const char UPDATE_HTML[] PROGMEM = R"HTML(<!doctype html><html><body style="font-family:sans-serif;max-width:420px;margin:2em auto">
@@ -272,9 +410,10 @@ static void handleRoot() {
     rows += "<div id=r" + n + ">Line " + n +
             "<div style=display:flex;gap:6px><input name=l" + n + " value=\"" + htmlEscape(cfg.text[i]) +
             "\"><input type=color name=c" + n + " value=\"" + hexColor(cfg.lineColor[i]) +
-            "\" style=width:60px><label style=white-space:nowrap><input type=checkbox name=k" + n +
-            " value=1 onchange=sh() style=width:auto" + (cfg.isClock[i] ? " checked" : "") +
-            "> Clock</label></div></div>";
+            "\" style=width:60px><select name=y" + n + " onchange=sh() style=width:90px>" +
+            "<option value=0" + (cfg.lineType[i] == LT_TEXT ? " selected" : "") + ">Text</option>" +
+            "<option value=1" + (cfg.lineType[i] == LT_CLOCK ? " selected" : "") + ">Clock</option>" +
+            "</select></div></div>";
   }
   p.replace("%LINES%", rows);
   p.replace("%NL%", String(cfg.lines));
@@ -294,18 +433,20 @@ static uint16_t parseColor(const String &s) {      // "#rrggbb" or "rrggbb"
   return dma->color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
-// Shared by the form and the API: lines=1|2|4, l1..l4 text, c1..c4 colors,
-// k1..k4 = 1 makes that line a clock, sec=0|1 seconds, text= alias for l1.
-// HTML forms omit unticked checkboxes, so the form passes fromForm=true and
-// missing k*/sec mean "off"; the API only changes what it names.
+// Shared by the form and the API: lines=1-4, l1..l4 text, c1..c4 colors,
+// y1..y4 line type 0=text 1=clock 2=timer (k1..k4=1/0 still accepted: clock/text),
+// sec=0|1 seconds, text= alias for l1.
+// HTML forms omit unticked checkboxes, so the form passes fromForm=true and a
+// missing sec means "off"; the API only changes what it names.
+// Returns true if a saved setting changed.
 static bool applyLineArgs(bool fromForm) {
   bool changed = false;
   for (int i = 0; i < 4; i++) {
-    String k = "k" + String(i + 1);
-    if (server.hasArg(k)) { cfg.isClock[i] = server.arg(k).toInt() != 0; changed = true; }
-    else if (fromForm)    { cfg.isClock[i] = false; changed = true; }
+    String n = String(i + 1);
+    if (server.hasArg("y" + n))      { cfg.lineType[i] = server.arg("y" + n).toInt() % LT_COUNT; changed = true; }
+    else if (server.hasArg("k" + n)) { cfg.lineType[i] = server.arg("k" + n).toInt() ? LT_CLOCK : LT_TEXT; changed = true; }
   }
-  if (server.hasArg("sec")) cfg.seconds = fromForm || server.arg("sec").toInt() != 0;
+  if (server.hasArg("sec")) { cfg.seconds = fromForm || server.arg("sec").toInt() != 0; changed = true; }
   else if (fromForm)        cfg.seconds = false;
   if (server.hasArg("lines")) { cfg.lines = validLines(server.arg("lines").toInt()); changed = true; }
   if (server.hasArg("text"))  { cfg.text[0] = server.arg("text"); changed = true; }
@@ -331,15 +472,103 @@ static void handleSave() {
   server.send(303);
 }
 
-// GET /api?mode=1&lines=2&k1=1&sec=1&l2=...&c2=ff0000&brt=..   -> JSON state
+static String jsonEscape(const String &in) {
+  String o;
+  for (char ch : in) { if (ch == '"' || ch == '\\') o += '\\'; if ((uint8_t)ch >= 0x20) o += ch; }
+  return o;
+}
+
+// Timer slots (not saved to flash):
+//   t1..t4 = Unix time the timer ends (seconds; 0 or empty clears)
+//   r1..r4 = alternatively, seconds remaining
+//   n1..n4 = label, e.g. "Pasta"
+static void applyTimerArgs() {
+  for (int i = 0; i < 4; i++) {
+    String n = String(i + 1);
+    if (server.hasArg("t" + n)) timers[i].end = (time_t)atoll(server.arg("t" + n).c_str());
+    if (server.hasArg("r" + n)) {
+      long r = server.arg("r" + n).toInt();
+      timers[i].end = r > 0 ? time(nullptr) + r : 0;
+    }
+    if (server.hasArg("n" + n)) timers[i].label = server.arg("n" + n);
+    if (!timers[i].end && !server.hasArg("n" + n)) timers[i].label = "";
+  }
+}
+
+// Flashing (not saved): f1..f4 = 1 flash until turned off, 0 stop, N > 1 flash for N seconds
+//                       fp1..fp4 = ms per on/off step, 50-5000 (default 500)
+static void applyFlashArgs() {
+  for (int i = 0; i < 4; i++) {
+    String fp = "fp" + String(i + 1);
+    if (server.hasArg(fp)) flashMs[i] = constrain(server.arg(fp).toInt(), 50, 5000);
+    String k = "f" + String(i + 1);
+    if (!server.hasArg(k)) continue;
+    long v = server.arg(k).toInt();
+    if (v <= 0)      flashUntil[i] = 0;
+    else if (v == 1) flashUntil[i] = FLASH_FOREVER;
+    else { uint32_t d = millis() + (uint32_t)v * 1000UL; flashUntil[i] = (d == 0 || d == FLASH_FOREVER) ? d + 2 : d; }
+  }
+}
+
+static String alertJson(int i) {
+  const LineAlert &a = alerts[i];
+  if (!a.active) return "false";
+  String j = "{\"text\":\"" + jsonEscape(a.text) + "\",\"remaining\":";
+  j += a.until ? String((long)(a.until - millis()) / 1000) : String("null");
+  j += ",\"flash_ms\":" + String(a.flashMs) + "}";
+  return j;
+}
+
+// Alerts (not saved):
+//   alert=<text>  aline=1-4 (default 1)  acolor=rrggbb (default ff0000)
+//   adur=<seconds> (0 or omitted = stays until cleared)  aflash=<ms per step> (0 or omitted = steady)
+//   aclear=<line>|all  ends alerts; the line returns to its text, clock or timer
+static void applyAlertArgs() {
+  if (server.hasArg("aclear")) {
+    String c = server.arg("aclear");
+    if (c == "all") { for (auto &a : alerts) a.active = false; }
+    else { int n = c.toInt(); if (n >= 1 && n <= 4) alerts[n - 1].active = false; }
+  }
+  if (!server.hasArg("alert")) return;
+  int n = server.hasArg("aline") ? server.arg("aline").toInt() : 1;
+  if (n < 1 || n > 4) return;
+  LineAlert &a = alerts[n - 1];
+  a.text    = server.arg("alert");
+  a.color   = server.hasArg("acolor") ? parseColor(server.arg("acolor")) : dma->color565(255, 0, 0);
+  long dur  = server.hasArg("adur") ? server.arg("adur").toInt() : 0;
+  a.until   = dur > 0 ? millis() + (uint32_t)dur * 1000UL : 0;
+  if (dur > 0 && a.until == 0) a.until = 1;
+  long fl   = server.hasArg("aflash") ? server.arg("aflash").toInt() : 0;
+  a.flashMs = fl > 0 ? constrain(fl, 50, 5000) : 0;
+  a.scrollX = PANEL_W;
+  a.active  = true;
+}
+
+// GET /api?mode=1&lines=2&y1=1&t2=1764400000&n2=Pasta&f3=30&brt=..   -> JSON state
 static void handleApi() {
-  applyLineArgs(false);
-  if (server.hasArg("brt"))  { cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255); dma->setBrightness8(cfg.brightness); }
-  if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
-  if (server.args()) saveSettings();
+  applyTimerArgs();
+  applyFlashArgs();
+  applyAlertArgs();
+  bool save = applyLineArgs(false);
+  if (server.hasArg("brt"))  { cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255); dma->setBrightness8(cfg.brightness); save = true; }
+  if (server.hasArg("mode")) { cfg.mode = server.arg("mode").toInt() % MODE_COUNT; save = true; }
+  if (save) saveSettings();          // timer-only updates don't wear the flash
+  String tj = "[";
+  for (int i = 0; i < 4; i++) {
+    long rem = timers[i].end ? (long)(timers[i].end - time(nullptr)) : 0;
+    tj += String(i ? "," : "") + "{\"line\":" + String(i + 1) +
+          ",\"type\":\"" + (cfg.lineType[i] == LT_CLOCK ? "clock" : "text") +
+          "\",\"end\":" + String((long)timers[i].end) + ",\"remaining\":" + String(rem) +
+          ",\"label\":\"" + jsonEscape(timers[i].label) + "\"" +
+          ",\"flash\":" + (flashUntil[i] == 0 ? String("false") : flashUntil[i] == FLASH_FOREVER ? String("true")
+                            : String((long)(flashUntil[i] - millis()) / 1000)) +
+          ",\"flash_ms\":" + String(flashMs[i]) +
+          ",\"alert\":" + alertJson(i) + "}";
+  }
+  tj += "]";
   String j = "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
              ",\"lines\":" + String(cfg.lines) + ",\"seconds\":" + String(cfg.seconds ? "true" : "false") +
-             ",\"brightness\":" + String(cfg.brightness) + ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+             ",\"lines_detail\":" + tj + ",\"brightness\":" + String(cfg.brightness) + ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   server.send(200, "application/json", j);
 }
 

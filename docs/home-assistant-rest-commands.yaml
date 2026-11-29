@@ -1,0 +1,36 @@
+# Home Assistant -> Pixel64x32 panels: REST commands (configuration.yaml).
+#
+# Each panel's IP lives in a Text helper, so you can change it in the UI with
+# no YAML edit or restart:
+#   Settings -> Devices & services -> Helpers -> Create helper -> Text
+#     "pixeldisplay1" -> input_text.pixeldisplay1 = 192.168.1.50
+#     "pixeldisplay2" -> input_text.pixeldisplay2 = <second panel's IP>
+#
+# Every command takes  display: pixeldisplay1  (or pixeldisplay2).
+# Put this whole block in configuration.yaml (replacing any older
+# rest_command: entries for the panel) and restart HA once.
+
+rest_command:
+  # Anything the /api supports, e.g. query: "brt=70" or "mode=0"
+  pixel64x32:
+    url: "http://{{ states('input_text.' ~ display) }}/api?{{ query }}"
+    method: get
+    timeout: 5
+
+  # Countdown on a line: end = Unix time (0 clears), label = text
+  pixel64x32_timer:
+    url: "http://{{ states('input_text.' ~ display) }}/api?t{{ line }}={{ end }}&n{{ line }}={{ label | urlencode }}"
+    method: get
+    timeout: 5
+
+  # Text (and colour, hex without '#') on a line; also sets the line to Text
+  pixel64x32_text:
+    url: "http://{{ states('input_text.' ~ display) }}/api?y{{ line }}=0&l{{ line }}={{ text | urlencode }}&c{{ line }}={{ color }}"
+    method: get
+    timeout: 5
+
+# Example action in any automation or script:
+#   - action: rest_command.pixel64x32
+#     data:
+#       display: pixeldisplay1
+#       query: "brt=70"

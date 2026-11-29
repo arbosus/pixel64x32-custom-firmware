@@ -1,0 +1,56 @@
+# Home Assistant -> Pixel64x32: indoor temperature on line 3, coloured by HVAC.
+#
+# Shows "Indoor 71F":
+#   heating -> reddish orange, cooling -> blue, idle/off/fan -> cream
+#
+# 1. Replace climate.thermostat with your thermostat, in BOTH places below
+#    (Developer tools -> States, search "climate.").
+# 2. The panel needs 3 or 4 lines for line 3 to show (3 lines = 12 + 8 + 8 px;
+#    "Indoor 71F" is exactly 10 chars and fits the 8 px row without scrolling).
+# 3. Uses rest_command.pixel64x32_text from docs/home-assistant-rest-commands.yaml.
+#
+# Sends only when the temperature or heating/cooling state changes
+# (plus hourly and at HA start), since line text is saved to the panel's flash.
+
+alias: Pixel64x32 - Indoor temperature line
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: climate.thermostat             # place 1: your thermostat
+    attribute: current_temperature
+  - trigger: state
+    entity_id: climate.thermostat
+    attribute: hvac_action
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    hours: "/1"
+variables:
+  pixel_displays:                             # panels to show it on
+    - pixeldisplay1
+  pixel_line: 3
+  thermostat: climate.thermostat              # place 2: same entity
+  unit: F                                     # or C
+  colors:                                     # hex, no '#'
+    heating: ff3c00                           # reddish orange
+    cooling: 0070ff                           # blue
+    idle: ffe8b0                              # cream
+actions:
+  - variables:
+      temp: "{{ state_attr(thermostat, 'current_temperature') | float(none) }}"
+      action_now: "{{ state_attr(thermostat, 'hvac_action') or 'idle' }}"
+  - condition: template
+    value_template: "{{ temp is not none }}"
+  - variables:
+      text: "Indoor {{ temp | round(0) | int }}{{ unit }}"
+      color: "{{ colors.get(action_now, colors.idle) }}"
+  - repeat:
+      for_each: "{{ pixel_displays }}"
+      sequence:
+        - action: rest_command.pixel64x32_text
+          continue_on_error: true
+          data:
+            display: "{{ repeat.item }}"
+            line: "{{ pixel_line }}"
+            text: "{{ text }}"
+            color: "{{ color }}"
