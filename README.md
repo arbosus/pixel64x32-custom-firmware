@@ -4,6 +4,10 @@ Open firmware for the **GeekMagic Pixel64x32** (8" 64x32 HUB75 stock/crypto tick
 The vendor repo (github.com/GeekMagicClock/pixel64x32) ships binaries only; this project
 is a from-scratch PlatformIO build using hardware details recovered from those binaries.
 
+**[Complete guide: setup, every option, Home Assistant examples →](docs/GUIDE.md)**
+
+**Download:** ready-built `.bin` files are on the [Releases](../../releases) page. Flash one at `http://<panel-ip>/update`; no build tools needed.
+
 ## Hardware (recovered from stock V1.0.11 – V1.0.19)
 
 | Item | Value |
