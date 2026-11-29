@@ -1,6 +1,6 @@
 # Pixel64x32 Custom Firmware — Complete Guide
 
-For firmware v0.7.0.
+For firmware v0.8.0.
 
 - [Overview](#overview)
 - [Building and flashing](#building-and-flashing)
@@ -10,6 +10,7 @@ For firmware v0.7.0.
 - [HTTP API reference](#http-api-reference)
 - [Timers and flashing](#timers-and-flashing)
 - [Alerts](#alerts)
+- [MQTT](#mqtt)
 - [Home Assistant](#home-assistant)
 - [Troubleshooting and limits](#troubleshooting-and-limits)
 
@@ -21,6 +22,7 @@ Everything in this guide is controlled one of three ways:
 
 - **The settings page** at `http://<panel-ip>/`, for everyday settings.
 - **The HTTP API** at `http://<panel-ip>/api?...`, for anything, from a browser, a script or Home Assistant.
+- **MQTT**, with the same commands as the HTTP API, through your broker.
 - **The button**, for switching mode and turning the screen on or off.
 
 | Item | Value |
@@ -184,7 +186,7 @@ Every change is a GET to `http://<panel-ip>/api?` with any mix of the parameters
 
 ```json
 {
-  "version": "v0.7.0",
+  "version": "v0.8.0",
   "mode": 1,
   "lines": 2,
   "seconds": false,
@@ -192,7 +194,8 @@ Every change is a GET to `http://<panel-ip>/api?` with any mix of the parameters
     {"line": 1, "type": "clock", "end": 0, "remaining": 0, "label": "", "flash": false, "flash_ms": 500, "alert": false}
   ],
   "brightness": 60,
-  "ip": "192.168.1.50"
+  "ip": "192.168.1.50",
+  "mqtt": true
 }
 ```
 
@@ -281,6 +284,53 @@ From Home Assistant, with the general command:
     query: "alert={{ 'Players Online!' | urlencode }}&aline=2&adur=30&aflash=150"
 ```
 
+## MQTT
+
+MQTT takes exactly the same commands as the URL API: publish the part after `/api?` to the panel's command topic. It's off until you enter a broker on the settings page.
+
+**Settings page (MQTT box):**
+
+| Field | Notes |
+| --- | --- |
+| Broker host | IP or hostname of your broker; empty = MQTT off |
+| Port | Default 1883 |
+| User / Password | Leave empty for an open broker. A blank password field keeps the saved one |
+| Base topic | Default `pixel64x32/<last 6 hex digits of the MAC>`, e.g. set `pixeldisplay1` |
+
+The box shows the connection status and the exact command topic.
+
+**Topics:**
+
+| Topic | Direction | Payload |
+| --- | --- | --- |
+| `<base>/cmd` | You publish | Any API query, e.g. `alert=Door%20open&aline=2&adur=30&aflash=150` |
+| `<base>/state` | Panel publishes, retained | The same JSON as `/api`, after every command and every 60 s |
+| `<base>/status` | Panel publishes, retained | `online`, or `offline` (sent by the broker when the panel drops off) |
+
+**Examples:**
+
+```bash
+mosquitto_pub -h 192.168.1.10 -t pixeldisplay1/cmd -m "brt=10"
+mosquitto_pub -h 192.168.1.10 -t pixeldisplay1/cmd -m "alert=Players%20Online!&aline=3&adur=30&aflash=150"
+mosquitto_sub -h 192.168.1.10 -t "pixeldisplay1/#" -v
+```
+
+From Home Assistant:
+
+```yaml
+- action: mqtt.publish
+  data:
+    topic: pixeldisplay1/cmd
+    payload: "alert={{ 'Players Online!' | urlencode }}&aline=3&adur=30&aflash=150"
+```
+
+From Node-RED: an **mqtt out** node with topic `pixeldisplay1/cmd`, fed a message whose `msg.payload` is the query string.
+
+- **Encoding:** URL-encode text as you would in a URL (`%20` or `+` for spaces).
+- **Saving:** the same rules as HTTP. Text and settings are saved to flash; timers, flashing and alerts aren't.
+- **Broker down:** the panel retries every 5 s, backing off to once a minute. Each attempt can pause the display for up to about 3 s while it waits for the broker.
+- **HTTP still works** alongside MQTT; use either or both.
+
 ## Home Assistant
 
 Home Assistant drives the panels through three REST commands. Each command reads the panel's IP from a Text helper, so moving a panel only means editing its helper. The ready-made YAML is in this folder.
@@ -363,6 +413,7 @@ Most problems are a setting or the network rather than the firmware; the JSON fr
 | Strange characters instead of ° | 8 px or 16 px font has no ° | Use a letter, e.g. `71F` |
 | Connection refused after a short while | Another device has the same IP | Unplug the panel and ping its IP; if it still answers, find the device in your router's ARP table and your switch's MAC address table |
 | `pio` not recognized | PlatformIO not on PATH | `python -m platformio run` |
+| MQTT says not connected | Wrong host, port or login, or the broker isn't reachable from the panel's network | Check the MQTT box on the settings page; test with `mosquitto_sub` from another machine |
 | Version shows `-dirty` | Uncommitted changes | `git commit -am "..."` and `git tag` |
 | Panel black or garbled | Different panel driver chip | In `platformio.ini`, uncomment `-DPANEL_DRIVER=FM6126A` (or try `ICN2038S`, `FM6124`) |
 | Ghosting or shifted pixels | Clock timing | In `displayInit()`, try `mx.clkphase = false;` or `mx.i2sspeed = HUB75_I2S_CFG::HZ_10M;` |

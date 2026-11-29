@@ -10,6 +10,8 @@
 #include <WiFiManager.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <U8g2_for_Adafruit_GFX.h>
+#include <PubSubClient.h>
+#include <map>
 #include <time.h>
 #include "board.h"
 
@@ -17,6 +19,24 @@ static MatrixPanel_I2S_DMA *dma = nullptr;
 static U8G2_FOR_ADAFRUIT_GFX u8f;            // 12 px font renderer on top of the panel
 static WebServer server(80);
 static Preferences prefs;
+
+// Command arguments come from an HTTP request or an MQTT message. Both use the
+// same names (query-string style), so every option works the same over either.
+// MQTT client (defined here so the settings page can show its state)
+static WiFiClient mqttNet;
+static PubSubClient mqtt(mqttNet);
+static String   mqBase;                 // base topic in use
+static uint32_t mqLastTry = 0, mqLastState = 0, mqRetryMs = 5000;
+static String macSuffix();
+static void mqttSetup();
+static void mqttPublishState();
+
+static std::map<String, String> *mqttArgs = nullptr;   // set while handling an MQTT command
+static bool argHas(const String &k) { return mqttArgs ? mqttArgs->count(k) > 0 : server.hasArg(k); }
+static String argGet(const String &k) {
+  if (mqttArgs) { auto it = mqttArgs->find(k); return it == mqttArgs->end() ? String() : it->second; }
+  return server.arg(k);
+}
 
 // "Clock + line 1" from v0.1/v0.2 is gone: set line 1 to Clock in Lines mode instead.
 enum Mode : uint8_t { MODE_CLOCK = 0, MODE_LINES = 1, MODE_COUNT };
@@ -33,6 +53,9 @@ struct Settings {
   String  text[4] = {"Hello from custom firmware!", "Line 2", "Line 3", "Line 4"};
   uint8_t lineType[4] = {1, 0, 0, 0};       // LT_TEXT / LT_CLOCK / LT_TIMER per line
   uint16_t lineColor[4] = {0xFFFF, 0x07FF, 0xFFE0, 0xF81F};  // white, cyan, yellow, magenta
+  // MQTT (off while host is empty)
+  String   mqHost, mqUser, mqPass, mqTopic;     // empty topic = pixel64x32/<last 6 hex of MAC>
+  uint16_t mqPort = 1883;
 } cfg;
 
 static bool screenOn = true;
@@ -80,6 +103,11 @@ static void loadSettings() {
     else if (prefs.isKey(("lk" + n).c_str())) cfg.lineType[i] = prefs.getBool(("lk" + n).c_str()) ? LT_CLOCK : LT_TEXT;  // v0.3 setting
   }
   cfg.seconds    = prefs.getBool("sec", cfg.seconds);
+  cfg.mqHost     = prefs.getString("mqh", "");
+  cfg.mqPort     = prefs.getUShort("mqp", 1883);
+  cfg.mqUser     = prefs.getString("mqu", "");
+  cfg.mqPass     = prefs.getString("mqw", "");
+  cfg.mqTopic    = prefs.getString("mqt", "");
   prefs.end();
 }
 
@@ -96,6 +124,11 @@ static void saveSettings() {
   for (int i = 0; i < 4; i++) prefs.putUShort(("lc" + String(i)).c_str(), cfg.lineColor[i]);
   for (int i = 0; i < 4; i++) prefs.putUChar(("lt" + String(i)).c_str(), cfg.lineType[i]);
   prefs.putBool("sec", cfg.seconds);
+  prefs.putString("mqh", cfg.mqHost);
+  prefs.putUShort("mqp", cfg.mqPort);
+  prefs.putString("mqu", cfg.mqUser);
+  prefs.putString("mqw", cfg.mqPass);
+  prefs.putString("mqt", cfg.mqTopic);
   prefs.end();
 }
 
@@ -379,6 +412,14 @@ Clock-only color<input type=color name=col value="%COL%">
 POSIX TZ<input name=tz value="%TZ%">
 <label><input type=checkbox name=h12 style=width:auto %H12%> 12-hour</label><br>
 <label><input type=checkbox name=sec style=width:auto %SEC%> Show seconds</label><br><br>
+<fieldset><legend>MQTT (leave host empty to turn off)</legend>
+Broker host<input name=mqh value="%MQH%" placeholder="e.g. 192.168.1.10">
+Port<input type=number name=mqp value=%MQP%>
+User<input name=mqu value="%MQU%" autocomplete=off>
+Password<input type=password name=mqw placeholder="%MQW%" autocomplete=new-password>
+Base topic<input name=mqt value="%MQT%" placeholder="%MQTD%">
+<small>Status: %MQS%. Commands go to <b>%MQB%/cmd</b>, state on %MQB%/state.</small>
+</fieldset><br>
 <input type=submit value=Save></form>
 <p><a href=/update>Firmware update</a> &middot; <a href=/reboot>Reboot</a> &middot; <a href=/wifireset>Reset WiFi</a></p>
 <script>
@@ -422,6 +463,15 @@ static void handleRoot() {
   p.replace("%TZ%", htmlEscape(cfg.tz));
   p.replace("%H12%", cfg.hour12 ? "checked" : "");
   p.replace("%SEC%", cfg.seconds ? "checked" : "");
+  p.replace("%MQH%", htmlEscape(cfg.mqHost));
+  p.replace("%MQP%", String(cfg.mqPort));
+  p.replace("%MQU%", htmlEscape(cfg.mqUser));
+  p.replace("%MQW%", cfg.mqPass.length() ? "(unchanged)" : "");
+  String defTopic = String("pixel64x32/") + macSuffix();
+  p.replace("%MQTD%", defTopic);
+  p.replace("%MQT%", htmlEscape(cfg.mqTopic));
+  p.replace("%MQS%", !cfg.mqHost.length() ? "off" : (mqtt.connected() ? "connected" : "not connected"));
+  p.replace("%MQB%", htmlEscape(mqBase.length() ? mqBase : defTopic));
   p.replace("%MODE%", String(cfg.mode));
   server.send(200, "text/html", p);
 }
@@ -443,31 +493,40 @@ static bool applyLineArgs(bool fromForm) {
   bool changed = false;
   for (int i = 0; i < 4; i++) {
     String n = String(i + 1);
-    if (server.hasArg("y" + n))      { cfg.lineType[i] = server.arg("y" + n).toInt() % LT_COUNT; changed = true; }
-    else if (server.hasArg("k" + n)) { cfg.lineType[i] = server.arg("k" + n).toInt() ? LT_CLOCK : LT_TEXT; changed = true; }
+    if (argHas("y" + n))      { cfg.lineType[i] = argGet("y" + n).toInt() % LT_COUNT; changed = true; }
+    else if (argHas("k" + n)) { cfg.lineType[i] = argGet("k" + n).toInt() ? LT_CLOCK : LT_TEXT; changed = true; }
   }
-  if (server.hasArg("sec")) { cfg.seconds = fromForm || server.arg("sec").toInt() != 0; changed = true; }
+  if (argHas("sec")) { cfg.seconds = fromForm || argGet("sec").toInt() != 0; changed = true; }
   else if (fromForm)        cfg.seconds = false;
-  if (server.hasArg("lines")) { cfg.lines = validLines(server.arg("lines").toInt()); changed = true; }
-  if (server.hasArg("text"))  { cfg.text[0] = server.arg("text"); changed = true; }
+  if (argHas("lines")) { cfg.lines = validLines(argGet("lines").toInt()); changed = true; }
+  if (argHas("text"))  { cfg.text[0] = argGet("text"); changed = true; }
   for (int i = 0; i < 4; i++) {
     String n = String(i + 1);
-    if (server.hasArg("l" + n)) { cfg.text[i] = server.arg("l" + n); changed = true; }
-    if (server.hasArg("c" + n)) { cfg.lineColor[i] = parseColor(server.arg("c" + n)); changed = true; }
+    if (argHas("l" + n)) { cfg.text[i] = argGet("l" + n); changed = true; }
+    if (argHas("c" + n)) { cfg.lineColor[i] = parseColor(argGet("c" + n)); changed = true; }
   }
   if (changed) resetScroll();
   return changed;
 }
 
 static void handleSave() {
-  if (server.hasArg("mode")) cfg.mode = server.arg("mode").toInt() % MODE_COUNT;
+  if (argHas("mode")) cfg.mode = argGet("mode").toInt() % MODE_COUNT;
   applyLineArgs(true);
-  if (server.hasArg("brt"))  cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255);
-  if (server.hasArg("tz"))   { cfg.tz = server.arg("tz"); applyTz(); }
-  if (server.hasArg("col"))  cfg.color = parseColor(server.arg("col"));
-  cfg.hour12 = server.hasArg("h12");
+  if (argHas("brt"))  cfg.brightness = constrain(argGet("brt").toInt(), 0, 255);
+  if (argHas("tz"))   { cfg.tz = argGet("tz"); applyTz(); }
+  if (argHas("col"))  cfg.color = parseColor(argGet("col"));
+  cfg.hour12 = argHas("h12");
+  bool mqChanged = false;
+  if (argHas("mqh") && argGet("mqh") != cfg.mqHost)  { cfg.mqHost = argGet("mqh"); cfg.mqHost.trim(); mqChanged = true; }
+  if (argHas("mqp")) { uint16_t p = constrain(argGet("mqp").toInt(), 1, 65535); if (p != cfg.mqPort) { cfg.mqPort = p; mqChanged = true; } }
+  if (argHas("mqu") && argGet("mqu") != cfg.mqUser)  { cfg.mqUser = argGet("mqu"); mqChanged = true; }
+  if (argHas("mqw") && argGet("mqw").length())       { cfg.mqPass = argGet("mqw"); mqChanged = true; }   // blank = keep
+  if (argHas("mqt") && argGet("mqt") != cfg.mqTopic) { cfg.mqTopic = argGet("mqt"); cfg.mqTopic.trim(); mqChanged = true; }
+  if (!cfg.mqUser.length()) cfg.mqPass = "";        // clearing the user clears the password too
   if (screenOn) dma->setBrightness8(cfg.brightness);
   saveSettings();
+  if (mqChanged) mqttSetup();
+  else mqttPublishState();
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -485,13 +544,13 @@ static String jsonEscape(const String &in) {
 static void applyTimerArgs() {
   for (int i = 0; i < 4; i++) {
     String n = String(i + 1);
-    if (server.hasArg("t" + n)) timers[i].end = (time_t)atoll(server.arg("t" + n).c_str());
-    if (server.hasArg("r" + n)) {
-      long r = server.arg("r" + n).toInt();
+    if (argHas("t" + n)) timers[i].end = (time_t)atoll(argGet("t" + n).c_str());
+    if (argHas("r" + n)) {
+      long r = argGet("r" + n).toInt();
       timers[i].end = r > 0 ? time(nullptr) + r : 0;
     }
-    if (server.hasArg("n" + n)) timers[i].label = server.arg("n" + n);
-    if (!timers[i].end && !server.hasArg("n" + n)) timers[i].label = "";
+    if (argHas("n" + n)) timers[i].label = argGet("n" + n);
+    if (!timers[i].end && !argHas("n" + n)) timers[i].label = "";
   }
 }
 
@@ -500,10 +559,10 @@ static void applyTimerArgs() {
 static void applyFlashArgs() {
   for (int i = 0; i < 4; i++) {
     String fp = "fp" + String(i + 1);
-    if (server.hasArg(fp)) flashMs[i] = constrain(server.arg(fp).toInt(), 50, 5000);
+    if (argHas(fp)) flashMs[i] = constrain(argGet(fp).toInt(), 50, 5000);
     String k = "f" + String(i + 1);
-    if (!server.hasArg(k)) continue;
-    long v = server.arg(k).toInt();
+    if (!argHas(k)) continue;
+    long v = argGet(k).toInt();
     if (v <= 0)      flashUntil[i] = 0;
     else if (v == 1) flashUntil[i] = FLASH_FOREVER;
     else { uint32_t d = millis() + (uint32_t)v * 1000UL; flashUntil[i] = (d == 0 || d == FLASH_FOREVER) ? d + 2 : d; }
@@ -524,35 +583,46 @@ static String alertJson(int i) {
 //   adur=<seconds> (0 or omitted = stays until cleared)  aflash=<ms per step> (0 or omitted = steady)
 //   aclear=<line>|all  ends alerts; the line returns to its text, clock or timer
 static void applyAlertArgs() {
-  if (server.hasArg("aclear")) {
-    String c = server.arg("aclear");
+  if (argHas("aclear")) {
+    String c = argGet("aclear");
     if (c == "all") { for (auto &a : alerts) a.active = false; }
     else { int n = c.toInt(); if (n >= 1 && n <= 4) alerts[n - 1].active = false; }
   }
-  if (!server.hasArg("alert")) return;
-  int n = server.hasArg("aline") ? server.arg("aline").toInt() : 1;
+  if (!argHas("alert")) return;
+  int n = argHas("aline") ? argGet("aline").toInt() : 1;
   if (n < 1 || n > 4) return;
   LineAlert &a = alerts[n - 1];
-  a.text    = server.arg("alert");
-  a.color   = server.hasArg("acolor") ? parseColor(server.arg("acolor")) : dma->color565(255, 0, 0);
-  long dur  = server.hasArg("adur") ? server.arg("adur").toInt() : 0;
+  a.text    = argGet("alert");
+  a.color   = argHas("acolor") ? parseColor(argGet("acolor")) : dma->color565(255, 0, 0);
+  long dur  = argHas("adur") ? argGet("adur").toInt() : 0;
   a.until   = dur > 0 ? millis() + (uint32_t)dur * 1000UL : 0;
   if (dur > 0 && a.until == 0) a.until = 1;
-  long fl   = server.hasArg("aflash") ? server.arg("aflash").toInt() : 0;
+  long fl   = argHas("aflash") ? argGet("aflash").toInt() : 0;
   a.flashMs = fl > 0 ? constrain(fl, 50, 5000) : 0;
   a.scrollX = PANEL_W;
   a.active  = true;
 }
 
-// GET /api?mode=1&lines=2&y1=1&t2=1764400000&n2=Pasta&f3=30&brt=..   -> JSON state
-static void handleApi() {
+// ---------------------------------------------------------------- MQTT
+
+static String macSuffix() {
+  uint8_t m[6]; WiFi.macAddress(m);
+  char b[7]; snprintf(b, sizeof(b), "%02x%02x%02x", m[3], m[4], m[5]);
+  return b;
+}
+
+// Every command (HTTP /api or MQTT <base>/cmd). Returns nothing; saves only what needs saving.
+static void applyCommand() {
   applyTimerArgs();
   applyFlashArgs();
   applyAlertArgs();
   bool save = applyLineArgs(false);
-  if (server.hasArg("brt"))  { cfg.brightness = constrain(server.arg("brt").toInt(), 0, 255); dma->setBrightness8(cfg.brightness); save = true; }
-  if (server.hasArg("mode")) { cfg.mode = server.arg("mode").toInt() % MODE_COUNT; save = true; }
-  if (save) saveSettings();          // timer-only updates don't wear the flash
+  if (argHas("brt"))  { cfg.brightness = constrain(argGet("brt").toInt(), 0, 255); if (screenOn) dma->setBrightness8(cfg.brightness); save = true; }
+  if (argHas("mode")) { cfg.mode = argGet("mode").toInt() % MODE_COUNT; save = true; }
+  if (save) saveSettings();          // timer/flash/alert-only updates don't wear the flash
+}
+
+static String stateJson() {
   String tj = "[";
   for (int i = 0; i < 4; i++) {
     long rem = timers[i].end ? (long)(timers[i].end - time(nullptr)) : 0;
@@ -566,10 +636,101 @@ static void handleApi() {
           ",\"alert\":" + alertJson(i) + "}";
   }
   tj += "]";
-  String j = "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
-             ",\"lines\":" + String(cfg.lines) + ",\"seconds\":" + String(cfg.seconds ? "true" : "false") +
-             ",\"lines_detail\":" + tj + ",\"brightness\":" + String(cfg.brightness) + ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
-  server.send(200, "application/json", j);
+  return "{\"version\":\"" FW_VERSION "\",\"mode\":" + String(cfg.mode) +
+         ",\"lines\":" + String(cfg.lines) + ",\"seconds\":" + String(cfg.seconds ? "true" : "false") +
+         ",\"lines_detail\":" + tj + ",\"brightness\":" + String(cfg.brightness) +
+         ",\"ip\":\"" + WiFi.localIP().toString() + "\"" +
+         ",\"mqtt\":" + String(mqtt.connected() ? "true" : "false") + "}";
+}
+
+static void mqttPublishState() {
+  mqLastState = millis();
+  if (mqtt.connected()) mqtt.publish((mqBase + "/state").c_str(), stateJson().c_str(), true);
+}
+
+static String urlDecode(const String &in) {
+  String o; o.reserve(in.length());
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '+') o += ' ';
+    else if (c == '%' && i + 2 < in.length() && isxdigit(in[i + 1]) && isxdigit(in[i + 2])) {
+      char h[3] = {in[i + 1], in[i + 2], 0};
+      o += (char)strtol(h, nullptr, 16);
+      i += 2;
+    } else o += c;
+  }
+  return o;
+}
+
+// "alert=Hi%20there&aline=2" -> {alert: "Hi there", aline: "2"}
+static void parseQuery(const String &q, std::map<String, String> &out) {
+  int start = 0;
+  while (start < (int)q.length()) {
+    int amp = q.indexOf('&', start);
+    if (amp < 0) amp = q.length();
+    String pair = q.substring(start, amp);
+    int eq = pair.indexOf('=');
+    if (pair.length()) {
+      if (eq < 0) out[urlDecode(pair)] = "";
+      else out[urlDecode(pair.substring(0, eq))] = urlDecode(pair.substring(eq + 1));
+    }
+    start = amp + 1;
+  }
+}
+
+static void mqttCallback(char *topic, byte *payload, unsigned int len) {
+  String q; q.reserve(len);
+  for (unsigned int i = 0; i < len; i++) q += (char)payload[i];
+  q.trim();
+  if (q.startsWith("?")) q.remove(0, 1);
+  std::map<String, String> args;
+  parseQuery(q, args);
+  mqttArgs = &args;
+  applyCommand();
+  mqttArgs = nullptr;
+  mqttPublishState();
+}
+
+static void mqttSetup() {
+  mqtt.disconnect();
+  if (cfg.mqTopic.length()) mqBase = cfg.mqTopic;
+  else mqBase = String("pixel64x32/") + macSuffix();
+  while (mqBase.endsWith("/")) mqBase.remove(mqBase.length() - 1);
+  mqtt.setServer(cfg.mqHost.c_str(), cfg.mqPort);   // keeps the pointer: cfg.mqHost must not change without calling this again
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(2048);                         // state JSON is ~900 bytes, more with long alert text
+  mqtt.setSocketTimeout(2);
+  mqttNet.setTimeout(2);
+  mqLastTry = 0;
+  mqRetryMs = 5000;
+}
+
+// Topics: <base>/cmd (subscribe), <base>/state (retained JSON), <base>/status (online/offline, retained)
+static void mqttLoop() {
+  if (!cfg.mqHost.length() || WiFi.status() != WL_CONNECTED) return;
+  if (!mqtt.connected()) {
+    if (mqLastTry && millis() - mqLastTry < mqRetryMs) return;
+    mqLastTry = millis();
+    String id = "pixel64x32-" + macSuffix();
+    String will = mqBase + "/status";
+    bool ok = cfg.mqUser.length()
+      ? mqtt.connect(id.c_str(), cfg.mqUser.c_str(), cfg.mqPass.c_str(), will.c_str(), 0, true, "offline")
+      : mqtt.connect(id.c_str(), will.c_str(), 0, true, "offline");
+    if (!ok) { mqRetryMs = mqRetryMs >= 30000 ? 60000 : mqRetryMs * 2; return; }   // back off up to 1 min
+    mqRetryMs = 5000;
+    mqtt.publish(will.c_str(), "online", true);
+    mqtt.subscribe((mqBase + "/cmd").c_str());
+    mqttPublishState();
+  }
+  mqtt.loop();
+  if (millis() - mqLastState > 60000) mqttPublishState();   // keeps timer/alert countdowns fresh
+}
+
+// GET /api?mode=1&lines=2&y1=1&t2=1764400000&n2=Pasta&f3=30&brt=..   -> JSON state
+static void handleApi() {
+  applyCommand();
+  server.send(200, "application/json", stateJson());
+  mqttPublishState();
 }
 
 static void handleUpdateUpload() {
@@ -626,6 +787,7 @@ void setup() {
   showStatus("IP:", ip.c_str(), 0x07E0);
   configTzTime(cfg.tz.c_str(), "pool.ntp.org", "time.nist.gov");
   webSetup();
+  mqttSetup();
   delay(2500);
 
 #ifdef PROBE_BUTTON
@@ -635,6 +797,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  mqttLoop();
 #ifdef PROBE_BUTTON
   probeLoop();
   delay(10);
