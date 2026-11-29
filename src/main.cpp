@@ -62,7 +62,6 @@ static void displayInit() {
 #ifdef PANEL_DRIVER
   mx.driver = HUB75_I2S_CFG::PANEL_DRIVER;
 #endif
-  mx.clkphase = false;
   dma = new MatrixPanel_I2S_DMA(mx);
   dma->begin();
   dma->setBrightness8(cfg.brightness);
